@@ -1,0 +1,83 @@
+<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Marine Layer · triangle ceiling</title>
+<style>
+ html,body{margin:0;background:#0a0d10;color:#dfe6e8;font:15px/1.5 -apple-system,system-ui,sans-serif}
+ #w{padding:18px;max-width:640px;margin:0 auto}
+ h1{font-size:19px;margin:0 0 4px;letter-spacing:.02em}
+ p{color:#8b979d;margin:0 0 16px;font-size:13px}
+ canvas{width:100%;height:190px;background:#000;border-radius:8px;display:block}
+ button{width:100%;padding:15px;margin:16px 0;font-size:16px;border:0;border-radius:8px;
+   background:#79d6bb;color:#07211c;font-weight:600}
+ button:disabled{background:#2a3a38;color:#6c807c}
+ table{width:100%;border-collapse:collapse;margin-top:14px;font-variant-numeric:tabular-nums}
+ th,td{padding:7px 6px;text-align:right;border-bottom:1px solid #1b2328;font-size:14px}
+ th{color:#7d8a90;font-weight:500;text-align:right}
+ td:first-child,th:first-child{text-align:left}
+ .ok{color:#79d6bb}.warn{color:#f7dd92}.bad{color:#ee4233}
+ #gpu{font-size:12px;color:#6d7a80;margin-top:14px;word-break:break-word}
+ #verdict{margin-top:16px;padding:14px;border-radius:8px;background:#101a1e;font-size:15px;display:none}
+</style></head><body><div id=w>
+<h1>Triangle ceiling</h1>
+<p>Draws increasing numbers of triangles and times the frames. Takes about 30 seconds. Keep the screen on.</p>
+<canvas id=c></canvas>
+<button id=go>Run the test</button>
+<table id=t><thead><tr><th>triangles</th><th>ms/frame</th><th>fps</th></tr></thead><tbody></tbody></table>
+<div id=verdict></div>
+<div id=gpu></div>
+</div><script>
+const c=document.getElementById('c'),go=document.getElementById('go'),tb=document.querySelector('#t tbody');
+const gl=c.getContext('webgl2',{antialias:false,powerPreference:'high-performance'});
+const dbg=gl&&gl.getExtension('WEBGL_debug_renderer_info');
+document.getElementById('gpu').textContent =
+  (gl?('GPU: '+(dbg?gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL):'hidden')):'NO WEBGL2')
+  +' · screen '+innerWidth+'x'+innerHeight+' dpr '+devicePixelRatio;
+function resize(){ c.width=Math.min(1280,innerWidth*devicePixelRatio); c.height=190*devicePixelRatio; gl.viewport(0,0,c.width,c.height); }
+resize();
+const VS=`#version 300 es
+in vec3 p; uniform float t;
+void main(){ float s=sin(t+p.z*6.0)*0.03; gl_Position=vec4(p.x+s,p.y,p.z*0.5,1.0); }`;
+const FS=`#version 300 es
+precision mediump float; out vec4 o;
+void main(){ o=vec4(0.25,0.42,0.47,1.0); }`;
+function prog(){ const v=gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(v,VS); gl.compileShader(v);
+ const f=gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(f,FS); gl.compileShader(f);
+ const p=gl.createProgram(); gl.attachShader(p,v); gl.attachShader(p,f); gl.bindAttribLocation(p,0,'p');
+ gl.linkProgram(p); return p; }
+const P=prog(); gl.useProgram(P); const uT=gl.getUniformLocation(P,'t');
+gl.enable(gl.DEPTH_TEST);
+function buf(N){ const a=new Float32Array(N*9);
+ for(let i=0;i<N;i++){ const x=Math.random()*2-1,y=Math.random()*2-1,z=Math.random(),s=0.012;
+  a[i*9]=x;a[i*9+1]=y;a[i*9+2]=z; a[i*9+3]=x+s;a[i*9+4]=y;a[i*9+5]=z; a[i*9+6]=x;a[i*9+7]=y+s;a[i*9+8]=z; }
+ const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+ gl.bufferData(gl.ARRAY_BUFFER,a,gl.STATIC_DRAW); gl.enableVertexAttribArray(0);
+ gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0); return b; }
+const frame=()=>new Promise(r=>requestAnimationFrame(r));
+async function measure(N){
+  const b=buf(N); let t=0;
+  for(let i=0;i<8;i++){ gl.uniform1f(uT,t+=0.05); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES,0,N*3); await frame(); }
+  const R=24, t0=performance.now();
+  for(let i=0;i<R;i++){ gl.uniform1f(uT,t+=0.05); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES,0,N*3); await frame(); }
+  const ms=(performance.now()-t0)/R;
+  gl.deleteBuffer(b); return ms;
+}
+go.onclick=async()=>{
+  go.disabled=true; go.textContent='running…'; tb.innerHTML='';
+  const steps=[100000,250000,500000,800000,1200000,1800000,2500000];
+  let ceiling=0;
+  for(const N of steps){
+    const ms=await measure(N); const fps=1000/ms;
+    const cls = fps>=58?'ok':fps>=30?'warn':'bad';
+    if(fps>=58) ceiling=N;
+    tb.insertAdjacentHTML('beforeend',
+      `<tr><td>${N.toLocaleString()}</td><td class=${cls}>${ms.toFixed(1)}</td><td class=${cls}>${fps.toFixed(0)}</td></tr>`);
+    if(fps<22) break;
+  }
+  const v=document.getElementById('verdict'); v.style.display='block';
+  v.innerHTML='<b>Ceiling at 60fps: '+(ceiling?ceiling.toLocaleString()+' triangles':'under 100,000')+
+    '</b><br><span style="color:#8b979d;font-size:13px">Geometry only, no textures, lights or shadows. '+
+    'Budget the real game at roughly a third of this.</span>';
+  go.textContent='done — screenshot this'; };
+</script></body></html>
