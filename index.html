@@ -175,6 +175,7 @@ THE SOFTWARE.
     <label for="g-pad">Button size<input type="range" id="g-pad" min="80" max="140" step="5" value="100"></label>
     <label for="g-lab">Button labels<input type="checkbox" id="g-lab" checked></label>
     <label for="g-glow">Glow<input type="range" id="g-glow" min="0" max="100" step="5" value="30"></label>
+    <label for="g-cam">Camera height<input type="range" id="g-cam" min="26" max="40" step="1" value="33"></label>
     <label for="g-res">Resolution<select id="g-res"><option value="auto">Auto, keeps it smooth</option><option value="1">Full</option><option value="1.12">Fine · 112%</option><option value=".75">75%</option><option value=".5">50%</option></select></label>
   <label for="hr"><span>Time of day <span id="hrv"></span></span><input type="range" id="hr" min="0" max="23.9" step=".1" value="19.2"></label>
   <label for="hold">Stop the clock<input type="checkbox" id="hold"></label>
@@ -252,9 +253,52 @@ const clamp = (v, a, b) => v < a ? a : v > b ? b : v, lerp = (a, b, t) => a + (b
 const sst = (a, b, v) => { v = clamp((v - a) / (b - a), 0, 1); return v * v * (3 - 2 * v) };
 
 const colDist = (x, z) => ((x - CX) - CS * (z - CZ)) / CN;       // signed distance to Columbus Ave
-function hgt(x, z) {                                             // Telegraph Hill, and a rise toward Russian Hill
+function hgtRaw(x, z) {                                          // Telegraph Hill, and a rise toward Russian Hill
   const a = x - 277, b = z - 98;
   return 24 * Math.exp(-(a * a + b * b) / 6000) + 9 * sst(64, -6, x) + 3 * sst(262, 350, z) * sst(330, 180, x);
+}
+// DOOR APRONS. A building has one flat floor but the hill moves under it, so on a slope the
+// pavement outside a door sits below the threshold and you drop half a storey stepping out.
+// Real streets solve this by GRADING the pavement up to the door, so we do the same: after
+// the buildings are placed, every perimeter door pushes a small apron of terrain toward its
+// own threshold height. Baked into a grid once, so hgt() stays a single lookup — this has to
+// be in the height function itself, not the mesh, or collision and the mesh would disagree.
+let APRON = null;                                                // Float32Array(W*D) of deltas
+function hgt(x, z) {
+  const y = hgtRaw(x, z);
+  if (!APRON) return y;
+  const i = x | 0, j = z | 0;
+  if (i < 0 || j < 0 || i >= W || j >= D) return y;
+  return y + APRON[j * W + i];
+}
+function bakeAprons(radius = 3.2) {
+  const A = new Float32Array(W * D);
+  const wgt = new Float32Array(W * D);
+  // One pass over each building's expanded bounding box, measuring distance to the footprint
+  // edge. The obvious version — stamp a disc around every perimeter cell — is
+  // O(perimeter x disc) and cost 4 s of startup on its own; this is O(area).
+  for (const b of B) {
+    if (!b) continue;
+    const r = radius, target = b.base;
+    const x0 = Math.max(0, (b.x - r) | 0), x1 = Math.min(W - 1, Math.ceil(b.x + b.w + r));
+    const z0 = Math.max(0, (b.z - r) | 0), z1 = Math.min(D - 1, Math.ceil(b.z + b.d + r));
+    for (let j = z0; j <= z1; j++) {
+      for (let i = x0; i <= x1; i++) {
+        // distance from this cell to the footprint rectangle (0 inside)
+        const dx = Math.max(b.x - (i + .5), 0, (i + .5) - (b.x + b.w));
+        const dz = Math.max(b.z - (j + .5), 0, (j + .5) - (b.z + b.d));
+        const d = Math.hypot(dx, dz);
+        if (d > r) continue;
+        const t = 1 - d / r;
+        const k = t * t * (3 - 2 * t);                          // smooth falloff, no hard lip
+        const o = j * W + i;
+        A[o] += (target - hgtRaw(i + .5, j + .5)) * k;
+        wgt[o] += k;
+      }
+    }
+  }
+  for (let o = 0; o < A.length; o++) if (wgt[o] > 0) A[o] /= wgt[o];
+  APRON = A;
 }
 // distance to lanes and the hill road, baked on a half-tile grid
 const XW = W * 2 + 1, XD = D * 2 + 1, XR = new Float32Array(XW * XD).fill(6), HP = [];
@@ -292,6 +336,42 @@ const HOTELS = ['Hotel Albatross', 'Hotel Belvedere', 'Hotel Sorrento', 'Hotel F
 const PASTEL = ['#d9c7a3', '#c98f77', '#9fb3a6', '#cdb7c0', '#8fa3b8', '#e2d8c6', '#b9736a', '#d8b26e', '#a7a9b4', '#c7cfc0', '#7f93a0', '#dcc0ae', '#b7a089', '#e6dfd2', '#92a58a'];
 const BRICK = ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42'];
 
+// ---- districts -------------------------------------------------------------------
+// Measurement showed the city had none: avg-floors spread 0.33, styles sprinkled evenly.
+// So they are authored. Each district owns a palette, a style mix, a height band and a
+// brick rate, and is defined by where it sits against Columbus, the park and the hill.
+const DIST = {
+  columbus: { name: 'Columbus', styles: ['med', 'med', 'edwardian', 'victorian'], brick: .30,
+    cols: ['#9a2f2a', '#b4452f', '#2f4a3a', '#7a2f33', '#c8a24a', '#8a3b2a', '#d8b26e'],
+    trim: ['#f3efe6', '#e8d9a8', '#2f4a44'], floors: [3, 3, 4, 4, 5], shopRate: .92 },
+  grant: { name: 'Grant Ave', styles: ['med', 'med', 'edwardian'], brick: .18,
+    cols: ['#b8322e', '#c8452f', '#d4a03a', '#8e2f2c', '#e0b958', '#a33b30'],
+    trim: ['#f0d98a', '#c8302c', '#2a2a2a'], floors: [3, 4, 4, 5], shopRate: .85 },
+  telegraph: { name: 'Telegraph Hill', styles: ['shingle', 'shingle', 'modern', 'victorian'], brick: .05,
+    cols: ['#8a6a4c', '#7a6450', '#9a7a58', '#6f7a70', '#a8906c', '#6a6256'],
+    trim: ['#efe9dc', '#5a4a40', '#6f7a70'], floors: [2, 2, 3, 3], shopRate: .10 },
+  wharf: { name: 'Waterfront', styles: ['brick', 'brick', 'modern'], brick: .80,
+    cols: ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42', '#85524a'],
+    trim: ['#5a4a40', '#8a9a9e', '#3d4448'], floors: [2, 2, 3, 4], shopRate: .25 },
+  russian: { name: 'Russian Hill', styles: ['victorian', 'victorian', 'edwardian'], brick: .08,
+    cols: ['#cdb7c0', '#9fb3a6', '#e2d8c6', '#c7cfc0', '#dcc0ae', '#e6dfd2', '#b8c4d0'],
+    trim: ['#f3efe6', '#efe9dc', '#6d2f2a'], floors: [3, 3, 4, 4], shopRate: .18 },
+  square: { name: 'Washington Square', styles: ['edwardian', 'edwardian', 'med'], brick: .20,
+    cols: ['#d9c7a3', '#e6dfd2', '#b7a089', '#a7a9b4', '#cfc3ab'],
+    trim: ['#efe9dc', '#f3efe6', '#5a4a40'], floors: [3, 3, 4], shopRate: .40 }
+};
+// One rule, evaluated per building centre. Order matters: the spine wins over the quarter.
+function districtAt(x, z) {
+  if (x > 248 || (x > 232 && z < 140)) return 'telegraph';       // the hill and Coit's shoulder
+  if (z < 62) return 'wharf';                                     // flat, exposed, north
+  if (Math.abs(colDist(x, z)) < 22) return 'columbus';            // the diagonal spine
+  if (x > 108 && x < 186 && z > 232) return 'grant';              // the south seam
+  if (x > 36 && x < 116 && z > 128 && z < 192) return 'square';   // around the park
+  if (x < 110) return 'russian';                                  // west slope
+  return z > 200 ? 'grant' : 'square';
+}
+
+
 (function build() {
   const R = rng(1906), ri = (a, b) => a + Math.floor(R() * (b - a + 1)), pick = a => a[Math.floor(R() * a.length)];
   let shopN = 0, hotelN = 0;
@@ -309,14 +389,24 @@ const BRICK = ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42'];
     }
     const b = { id: B.length, x, z, w, d, face, mir: R() < .5, seed: ri(1, 1e9), ...o };
     b.W = face === 'N' || face === 'S' ? w : d; b.D = face === 'N' || face === 'S' ? d : w;
-    if (b.W < 8 || b.D < 13) return null;
+    if (b.W < 5 || b.D < 13) return null;   // 5 allows a genuine narrow rowhouse
     const cx = x + w / 2, cz = z + d / 2, hillside = cx > 256 || (cx > 236 && cz < 140), lane = laneSD(...uv(b, b.W >> 1, -2)) < 3, main = !hillside && !lane && (trimmed || Math.abs(colDist(cx, cz)) < 24 || (Math.abs(cx - 183) < 18 && cz > 120 && R() < .85) || (Math.abs(cz - 238) < 18 && R() < .7) || (Math.abs(cx - 112) < 18 && R() < .6) || (Math.abs(cz - 186) < 18 && R() < .4) || (Math.abs(cz - 291) < 18 && R() < .4));
-    if (!b.kind) b.kind = b.W >= 13 && !hillside && !lane && R() < .5 ? 'hotel' : main ? 'mixed' : 'apt';
-    if (!b.n) b.n = b.kind === 'hotel' ? ri(4, 6) : b.kind === 'mixed' ? pick([2, 3, 3, 4]) : pick(hillside || lane ? [2, 2, 3, 3] : [3, 3, 4, 2]);
-    b.brick = b.kind === 'hotel' || (b.kind === 'mixed' && R() < .25);
-    b.col = b.brick ? pick(BRICK) : pick(PASTEL); b.trim = pick(['#efe9dc', '#e7dfcf', '#5a4a40', '#2f4a44', '#6d2f2a', '#f3efe6']);
-    b.style = b.brick ? 'brick' : hillside ? pick(['shingle', 'modern', 'victorian', 'med']) : pick(['edwardian', 'edwardian', 'victorian', 'victorian', 'med', 'edwardian']); if (b.style === 'shingle') b.col = pick(['#8a6a4c', '#7a6450', '#9a7a58', '#6f7a70']);
-    b.bays = !b.brick && b.kind !== 'church' && b.style !== 'modern' && R() < (b.style === 'med' ? .5 : .9);
+    // District decides style, palette and height band, so a quarter reads as a place.
+    b.dist = districtAt(cx, cz); const DQ = DIST[b.dist];
+    // Hotels want the widest frontage on the block. The threshold was 13, but the narrow
+    // variant-C lot table (max 11) made that unreachable, so hotels silently stopped
+    // existing — and start() dereferenced the one it expects, crashing the game. Matched to
+    // the actual lot widths. Guarded in start() as well; a missing building class must
+    // never be fatal.
+    if (!b.kind) b.kind = b.W >= 10 && !hillside && !lane && R() < .5 ? 'hotel'
+      : (main || R() < DQ.shopRate * .55) ? 'mixed' : 'apt';
+    if (!b.n) b.n = b.kind === 'hotel' ? ri(4, 6) : pick(DQ.floors);
+    b.brick = b.kind === 'hotel' ? R() < .5 : R() < DQ.brick;
+    b.style = b.brick ? 'brick' : pick(DQ.styles);
+    b.col = b.brick ? pick(BRICK) : pick(DQ.cols);
+    b.trim = pick(DQ.trim);
+    b.bays = !b.brick && b.kind !== 'church' && b.style !== 'modern'
+      && R() < (b.dist === 'russian' ? .95 : b.style === 'med' ? .5 : .8);
     if (b.kind === 'mixed') { const s = SHOPS[shopN++ % SHOPS.length]; b.shop = s[1]; b.name = s[0]; b.sign = (shopN - 1) % SHOPS.length }
     if (b.kind === 'hotel') { b.sign = SHOPS.length + hotelN % HOTELS.length; b.name = HOTELS[hotelN++ % HOTELS.length] }
     // Leave a continuous service lane to the north street on the two enclosed west blocks.
@@ -327,13 +417,21 @@ const BRICK = ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42'];
     B.push(b);
     for (let j = z; j < z + d; j++) for (let i = x; i < x + w; i++) bm[j * W + i] = b.id;
     const p = uv(b, b.mir ? b.W - 2 : 1, -1); // street outside the front door
-    b.base = hgt(p[0] + .5, p[1] + .5) + .06;
+    // Sampled at the front door, deliberately. Taking the HIGH point of the whole frontage
+    // was tried and measured worse (168 -> 180 mismatched doors): it fights the pavement
+    // aprons, which already grade the ground to meet the threshold.
+    b.base = hgtRaw(p[0] + .5, p[1] + .5) + .06;
     b.H = b.H || b.n * FH; if (b.kind === 'mixed') { const c = uv(b, 3 + ((b.W - 3) >> 1), -1); if (Math.abs(hgt(c[0] + .5, c[1] + .5) + .06 - b.base) > .45) { b.kind = 'apt'; b.name = b.sign = b.shop = undefined } }
     return b;
   }
-  const row = (x0, x1, z, d, face) => { let x = x0; while (x1 - x >= 8) { let w = pick([8, 9, 10, 10, 11, 12, 14, 15]); if (x1 - x - w < 8) w = x1 - x; if (w > 17) w = 9; add(x, z, w, d, face); x += w } };
-  const colm = (z0, z1, x, w, face) => { let z = z0; while (z1 - z >= 8) { let d = pick([8, 9, 10, 11, 12, 14]); if (z1 - z - d < 8) d = z1 - z; if (d > 17) d = 9; add(x, z, w, d, face); z += d } };
-  const block = (x0, x1, z0, z1, dn = 14) => { row(x0, x1, z0, dn, 'N'); row(x0, x1, z1 - dn, dn, 'S'); const mz = z0 + dn, md = z1 - z0 - 2 * dn; if (md >= 8 && x1 - x0 >= 15) { add(x0, mz, 14, md, 'W'); if (x1 - x0 >= 28) add(x1 - 14, mz, 14, md, 'E') } };
+  // North Beach lots are narrow and deep (25ft x 100ft). Ours were 8-15 wide by 14 deep —
+  // square, which reads as a field of blocks instead of a street wall. Frontage tightened and
+  // depth nearly doubled, so a block face is many thin houses rather than a few fat ones.
+  const LOTS = [5, 5, 6, 6, 6, 7, 7, 8, 9, 11];   // p50 8, occasional wide corner lot
+  const row = (x0, x1, z, d, face) => { let x = x0; while (x1 - x >= 5) { let w = pick(LOTS); if (x1 - x - w < 5) w = x1 - x; if (w > 15) w = 8; add(x, z, w, d, face); x += w } };
+  const colm = (z0, z1, x, w, face) => { let z = z0; while (z1 - z >= 5) { let d = pick(LOTS); if (z1 - z - d < 5) d = z1 - z; if (d > 15) d = 8; add(x, z, w, d, face); z += d } };
+  const LOT_D = 20;   // lot depth: two rows back-to-back now fill a 37-deep block
+  const block = (x0, x1, z0, z1, dn = Math.min(LOT_D, (z1 - z0) >> 1)) => { row(x0, x1, z0, dn, 'N'); row(x0, x1, z1 - dn, dn, 'S'); const mz = z0 + dn, md = z1 - z0 - 2 * dn; if (md >= 8 && x1 - x0 >= 15) { add(x0, mz, 14, md, 'W'); if (x1 - x0 >= 28) add(x1 - 14, mz, 14, md, 'E') } };
   // landmark first, then each block as it sits on the map
   add(64, 103, 18, 22, 'S', { kind: 'church', n: 1, H: 8.2, name: 'Church on the square', col: '#e6dcc6', mir: false });
   for (const [a, b] of [[0, 30], [46, 104], [120, 175], [191, 236]]) row(a, b, 2, 17, 'S');
@@ -345,7 +443,7 @@ const BRICK = ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42'];
   block(0, 30, 246, 283); block(46, 80, 246, 283); row(88, 104, 246, 14, 'N'); row(88, 104, 268, 15, 'S'); block(120, 175, 246, 283); block(191, 244, 246, 283); block(260, 317, 246, 283);
   for (const [a, b] of [[0, 30], [46, 104], [120, 175], [191, 244], [260, 317]]) row(a, b, 299, 15, 'N');
   // fill what is left of any street frontage
-  for (let k = 0; k < 40000; k++) { const f = 'NESW'[R() * 4 | 0], fw = ri(8, 12), dp = ri(13, 15), n = f === 'N' || f === 'S', w = n ? fw : dp, d = n ? dp : fw, x = R() * (W - w) | 0, z = R() * (D - d) | 0; if (bad(x, z, w, d)) continue; let hit = 0; for (let i = 0; i < fw; i++) for (let q = 1; q < 5; q++) { const X = n ? x + i : f === 'E' ? x + w - 1 + q : x - q, Z = n ? (f === 'S' ? z + d - 1 + q : z - q) : z + i; if (X < 0 || Z < 0 || X >= W || Z >= D || bm[Z * W + X]) break; if (surf(X + .5, Z + .5) === 1) { hit++; break } } if (hit >= 3) add(x, z, w, d, f, { exact: 1 }) }
+  for (let k = 0; k < 40000; k++) { const f = 'NESW'[R() * 4 | 0], fw = ri(7, 10), dp = ri(15, 19), n = f === 'N' || f === 'S', w = n ? fw : dp, d = n ? dp : fw, x = R() * (W - w) | 0, z = R() * (D - d) | 0; if (bad(x, z, w, d)) continue; let hit = 0; for (let i = 0; i < fw; i++) for (let q = 1; q < 5; q++) { const X = n ? x + i : f === 'E' ? x + w - 1 + q : x - q, Z = n ? (f === 'S' ? z + d - 1 + q : z - q) : z + i; if (X < 0 || Z < 0 || X >= W || Z >= D || bm[Z * W + X]) break; if (surf(X + .5, Z + .5) === 1) { hit++; break } } if (hit >= 3) add(x, z, w, d, f, { exact: 1 }) }
 
   // street furniture (keep the cells outside every door clear)
   const resv = new Set();
@@ -401,7 +499,7 @@ const BRICK = ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42'];
   for (let k = 0; k < 60; k++) { const x = R() * 30, z = 36 + R() * 34; if (x > 2.5 && x < 27 && z > 38 && z < 68) continue; put('tree', x, z, { s: 1 + R() * .5 }) } for (const [x, z] of [[2, 53], [28, 53], [14, 37], [14, 70]]) lamp(x, z);
   // traffic signals and tram wires
   for (const a of NS) for (const e of EW) if (a[2] < e[1] && a[3] > e[1] && e[2] < a[1] && e[3] > a[1] && Math.abs(colDist(a[1], e[1])) < 90) { put('signal', a[1] + 5.6, e[1] + 5.6, { a: 0 }); put('signal', a[1] - 5.8, e[1] - 5.8, { a: Math.PI }) }
-  for (let z = 98; z < D - 12; z += 16) props.push({ t: 'wire', x: cl(z), z, x2: cl(z + 16), z2: z + 16 }); for (let z = 2; z < D - 14; z += 15) props.push({ t: 'wire', x: 112, z, x2: 112, z2: z + 15 }); for (let x = 2; x < W - 16; x += 15) props.push({ t: 'wire', x, z: 186, x2: x + 15, z2: 186 });
+  for (let z = 98; z < D - 12; z += 16) { const a = cl(z), b = cl(z + 16); if (a < 1 || b < 1 || a > W - 1 || b > W - 1) continue; props.push({ t: 'wire', x: a, z, x2: b, z2: z + 16 }) } for (let z = 2; z < D - 14; z += 15) props.push({ t: 'wire', x: 112, z, x2: 112, z2: z + 15 }); for (let x = 2; x < W - 16; x += 15) props.push({ t: 'wire', x, z: 186, x2: x + 15, z2: 186 });
   // telephone poles with their wires, palms, postboxes, street names
   const poles = (pts) => { let last = null; for (const [x, z, a] of pts) { if (surf(x, z) !== 1 || !put('pole', x, z, { a })) { last = null; continue } const p = props[props.length - 1]; if (last && Math.hypot(p.x - last.x, p.z - last.z) < 26) props.push({ t: 'tele', x: last.x, z: last.z, x2: p.x, z2: p.z }); last = p } };
   for (const s of EW) if (s[1] !== 186) poles(Array.from({ length: 24 }, (_, i) => [8 + i * 15, s[1] - 6.6, 0])); for (const X of [38, 252, 325]) poles(Array.from({ length: 22 }, (_, i) => [X + 6.6, 7 + i * 15, 1]));
@@ -412,6 +510,9 @@ const BRICK = ['#8c4a3c', '#7a4438', '#9a5b45', '#6f4a42'];
   for (const b of B) if (b && (b.shop || b.kind === 'hotel')) {
     const p = uv(b, b.W >> 1, -2), c = b.kind === 'hotel' ? NEON[b.id % 2] : NEON[(b.id * 5 + 3) % 7]; b.neon = c; b.on = b.kind === 'hotel' || R() < .74; b.marq = (b.kind === 'hotel' && b.n >= 4) || (b.shop === 'bar' && b.n >= 3); if (b.on) lights.push({ x: p[0] + .5, z: p[1] + .5, r: 11, c, i: b.marq ? 2.6 : 1.7 });
   }
+  // Grade the pavement up to every front door. Must come AFTER every building exists and
+  // its base is fixed, and BEFORE anything reads ground height for placement or meshing.
+  bakeAprons();
 })();
 
 // Crooked block: compressed geography. Preserve lot RNG and reuse the lane distance field.
@@ -915,7 +1016,30 @@ function bodyGeo() {
 'use strict';
 // Rendering. Camera: fixed 2:1 dimetric view (30 degrees down, 45 degrees round), the projection classic isometric games use.
 const PXT = 128 / Math.SQRT2;                        // screen pixels per tile at 100% zoom (a tile is 128 px corner to corner)
-const VDIR = new THREE.Vector3(-Math.cos(Math.PI / 6) * Math.SQRT1_2, -.5, -Math.cos(Math.PI / 6) * Math.SQRT1_2);
+// Camera elevation. 30 deg is the classic 2:1 isometric; 35.26 is true isometric.
+// Live-adjustable from the options slider, because a still comparison could not settle it and
+// the right answer depends on a dressed street rather than a bare one. Raising it shows more
+// interior floor and reads elevation better, but it also sees over more fog — which weakens
+// the core visibility mechanic and makes the hilltops less of a privilege. Small changes only.
+const CAM_DEF = 33;
+const VDIR = new THREE.Vector3();
+let camDeg = CAM_DEF;
+function setCamDeg(d) {
+  d = Math.max(26, Math.min(40, isFinite(+d) ? +d : CAM_DEF));
+  camDeg = d;
+  const e = d * Math.PI / 180;
+  VDIR.set(-Math.cos(e) * Math.SQRT1_2, -Math.sin(e), -Math.cos(e) * Math.SQRT1_2);
+  try { localStorage.setItem('ml-cam', String(d)) } catch (err) { }
+  return d;
+}
+// NOTE: do not touch G in here. G is a `const` declared below, and `typeof G` does NOT
+// guard a temporal dead zone — it throws for let/const just like a bare reference does.
+setCamDeg((() => {
+  try {
+    const u = new URLSearchParams(location.search).get('cam');
+    return u || localStorage.getItem('ml-cam') || CAM_DEF;
+  } catch (e) { return CAM_DEF }
+})());
 const CUTN = 2048, POLN = 512, NL = 8;
 const SHR = matchMedia('(pointer:coarse)').matches ? 1024 : 2048;
 const G = { touch: SHR === 1024, set: { shadows: 1, ao: 1, bloom: 1, fog: 1, grade: 1 }, scale: 1 };
@@ -1155,9 +1279,65 @@ function initGfx(canvas) {
   const sc = G.scene = new THREE.Scene(), cast = G.cast = new THREE.Scene(); G.castM = [];
   // city, merged into tiles so off-screen parts are skipped
   _p('Compiling shaders'); const CK = 40, chunks = new Map(), at = (x, z) => { const k = (x / CK | 0) + ',' + (z / CK | 0); if (!chunks.has(k)) chunks.set(k, new MB()); return chunks.get(k) }, signs = [];
-  _p('Raising the buildings'); for (const b of B) if (b) shell(b, at(b.x + b.w / 2, b.z + b.d / 2), signs); for (const p of props) propMesh(p, at(p.x, p.z));
-  for (const mb of chunks.values()) { const g = mb.geo(), m = new THREE.Mesh(g, G.mCity); m.matrixAutoUpdate = false; sc.add(m); const s = new THREE.Mesh(g, G.mShadow); s.matrixAutoUpdate = false; cast.add(s) }
-  _p('Laying the ground'); for (let cz = 0; cz < D; cz += 58) for (let cx = 0; cx < W; cx += 58) { const mb = new MB(), hs = (x, z) => [x, hgt(x, z), z]; for (let z = cz; z < Math.min(D, cz + 58); z += 2) for (let x = cx; x < Math.min(W, cx + 58); x += 2) { const x1 = x + 2; mb.quad(hs(x, z), hs(x1, z), hs(x1, z + 2), hs(x, z + 2), [0, 1, 0], '#888888', 0) } const gg = mb.geo(), gp = gg.attributes.position, gn = gg.attributes.nor; for (let i = 0; i < gp.count; i++) { const x = gp.getX(i), z = gp.getZ(i), a = (hgt(x - 1, z) - hgt(x + 1, z)) / 2, c = (hgt(x, z - 1) - hgt(x, z + 1)) / 2, l = Math.hypot(a, 1, c); gn.array[i * 4] = a / l * 127; gn.array[i * 4 + 1] = 127 / l; gn.array[i * 4 + 2] = c / l * 127 } const m = new THREE.Mesh(gg, G.mGround); m.matrixAutoUpdate = false; sc.add(m) }
+  _p('Raising the buildings');
+  // Meshing 346 shells is 8 s of the 14 s startup, and none of it is needed until play
+  // begins — the title screen is an establishing shot of one marquee. So queue it and drain
+  // from the title loop in small slices, which keeps the frame alive and lets the start
+  // button report real progress instead of the page looking hung.
+  G.cityQ = [];
+  for (const b of B) if (b) G.cityQ.push(b);
+  G.cityTotal = G.cityQ.length;
+  G.cityUploaded = false;
+  G.drainCity = (budgetMs = 9) => {
+    const t0 = performance.now();
+    while (G.cityQ.length && performance.now() - t0 < budgetMs) {
+      const b = G.cityQ.shift();
+      shell(b, at(b.x + b.w / 2, b.z + b.d / 2), signs);
+    }
+    if (!G.cityQ.length && !G.cityUploaded) {
+      G.cityUploaded = true;
+      for (const p of props) propMesh(p, at(p.x, p.z));
+      for (const mb of chunks.values()) {
+        const g = mb.geo();
+        const m = new THREE.Mesh(g, G.mCity); m.matrixAutoUpdate = false; sc.add(m);
+        const s = new THREE.Mesh(g, G.mShadow); s.matrixAutoUpdate = false; cast.add(s);
+      }
+      if (G.onCityReady) G.onCityReady();
+    }
+    return G.cityUploaded;
+  };
+  G.cityProgress = () => G.cityTotal ? 1 - G.cityQ.length / G.cityTotal : 1;
+  _p('Laying the ground');
+  {
+    // Cache the heightfield once instead of calling hgt() five times per vertex.
+    // The old loop made ~553,000 hgt() calls (each an exp() plus three sst()) and cost
+    // 8.5 s at 6x throttle. One pass over a (W/2+3)x(D/2+3) grid is ~28,000 calls.
+    const ST = 2, GW = (W / ST | 0) + 3, GD = (D / ST | 0) + 3;
+    const HF = new Float32Array(GW * GD);
+    for (let j = 0; j < GD; j++) for (let i = 0; i < GW; i++) HF[j * GW + i] = hgt((i - 1) * ST, (j - 1) * ST);
+    const hc = (x, z) => HF[((z / ST | 0) + 1) * GW + ((x / ST | 0) + 1)];
+    // Central-difference normals straight off the cached grid: no extra hgt() calls at all.
+    const nrm = (x, z) => {
+      const i = (x / ST | 0) + 1, j = (z / ST | 0) + 1, o = j * GW + i;
+      const a = (HF[o - 1] - HF[o + 1]) / (2 * ST), c = (HF[o - GW] - HF[o + GW]) / (2 * ST);
+      const l = Math.hypot(a, 1, c);
+      return [a / l * 127, 127 / l, c / l * 127];
+    };
+    for (let cz = 0; cz < D; cz += 58) for (let cx = 0; cx < W; cx += 58) {
+      const mb = new MB(), hs = (x, z) => [x, hc(x, z), z];
+      for (let z = cz; z < Math.min(D, cz + 58); z += ST)
+        for (let x = cx; x < Math.min(W, cx + 58); x += ST) {
+          const x1 = x + ST, z1 = z + ST;
+          mb.quad(hs(x, z), hs(x1, z), hs(x1, z1), hs(x, z1), [0, 1, 0], '#888888', 0);
+        }
+      const gg = mb.geo(), gp = gg.attributes.position, gn = gg.attributes.nor;
+      for (let i = 0; i < gp.count; i++) {
+        const n = nrm(gp.getX(i), gp.getZ(i));
+        gn.array[i * 4] = n[0]; gn.array[i * 4 + 1] = n[1]; gn.array[i * 4 + 2] = n[2];
+      }
+      const m = new THREE.Mesh(gg, G.mGround); m.matrixAutoUpdate = false; sc.add(m);
+    }
+  }
   { // signs
     const p = [], uv0 = [], c = [], cid = [], ix = []; for (const p of props) if (p.t === 'signal') { const y = hgt(p.x, p.z) + 3.75, e = 1.15; signs.push({ p: [p.x + .12, y, p.z + .02], q: [p.x + .12 + e * 1.35, y, p.z + .02], r: [p.x + .12 + e * 1.35, y + .36, p.z + .02], t: [p.x + .12, y + .36, p.z + .02], i: 26 + p.ew, glow: 0, cid: 1023, col: [1, 1, 1] }, { p: [p.x + .02, y + .42, p.z + .12 + e * 1.35], q: [p.x + .02, y + .42, p.z + .12], r: [p.x + .02, y + .78, p.z + .12], t: [p.x + .02, y + .78, p.z + .12 + e * 1.35], i: 26 + p.ns, glow: 0, cid: 1023, col: [1, 1, 1] }) }
     signs.forEach((s, k) => { const n = k * 4; let t; if (s.glow) { const x0 = (1024 + (s.i % 10) * 100) / 2048, y0 = (s.i / 10 | 0) * 840 / SGH, y1 = y0 + BLADE[s.i].length * 70 / SGH, x1 = x0 + 96 / 2048; t = [[x0, y1], [x1, y1], [x1, y0], [x0, y0]] } else { const u0 = (s.i % 2) * .25, v0 = (s.i >> 1) * 128 / SGH; t = [[u0 + .005, v0 + 126 / SGH], [u0 + .245, v0 + 126 / SGH], [u0 + .245, v0 + 4 / SGH], [u0 + .005, v0 + 4 / SGH]] } [s.p, s.q, s.r, s.t].forEach((q, j) => { p.push(...q); uv0.push(...t[j]); const g = s.glow; c.push(...(g ? s.col.map(v => .25 + v * .75) : [.93, .88, .76]), g); cid.push(s.cid) }); ix.push(n, n + 1, n + 2, n, n + 2, n + 3) });
@@ -1235,7 +1415,6 @@ function bakeFloor(b, l) {
   G.intD.fill(0); for (let j = 0; j < (b.d + 2) * 2; j++) for (let i = 0; i < (b.w + 2) * 2; i++) { const x = ox + (i + .5) / 2, z = oz + (j + .5) / 2; if (bm[(z | 0) * W + (x | 0)] !== b.id) continue; let a = 0, c = 0; for (const s of src) { const d = Math.hypot(x - s[0], z - s[1]); if (d > s[3] || !clearLine(l, s[0], s[1], x, z, 1e9, b.id)) continue; const k = s[4] * Math.pow(1 - d / s[3], 2); if (s[2]) c += k; else a += k } const o = (j * 128 + i) * 4; G.intD[o] = Math.min(255, a * 210); G.intD[o + 1] = Math.min(255, c * 190) }
   G.intT.needsUpdate = true; G.u.uIR.value.set(ox, oz, 64, 64);
 }
-
 </script>
 <script>
 'use strict';
@@ -1304,7 +1483,10 @@ function start(load) {
   const L = home.lv[2] || home.lv[1], lv = home.lv.indexOf(L), r = L.rooms.findIndex(m => m.t === 'living'), c = []; for (let i = 0; i < home.w * home.d; i++) if (L.room[i] === r && !L.sol[i]) c.push(i); const m0 = L.rooms[r], mc = uv(home, (m0.u0 + m0.u1) >> 1, (m0.v0 + m0.v1) >> 1), at = i => [home.x + i % home.w, home.z + (i / home.w | 0)]; c.sort((a, b) => Math.hypot(at(a)[0] - mc[0], at(a)[1] - mc[1]) - Math.hypot(at(b)[0] - mc[0], at(b)[1] - mc[1])); const q = at(c[0]);
   P.x = q[0] + .5; P.z = q[1] + .5; P.lvl = lv; P.yaw = -.6;
   if (sv) { Object.assign(S, sv.S); Object.assign(P, sv.P); for (const k in S.doors) { const [b, l, i] = k.split(':').map(Number); if (B[b]) { genBuilding(B[b]); applyDoor(b, l, i, S.doors[k]) } } const hb = bm[(P.z | 0) * W + (P.x | 0)]; if (hb) genBuilding(B[hb]) }
-  const h = B.filter(b => b && b.kind === 'hotel' && Math.hypot(b.x - 90, b.z - 235) < 70).sort((a, b) => Math.hypot(a.x - 100, a.z - 240) - Math.hypot(b.x - 100, b.z - 240))[0]; genBuilding(h); S.rb = h.id; const des = h.lv[0].furn.find(f => f.t === 'reception') || h.lv[0].furn.find(f => f.c); des.c = 'desk'; S.rk = des.key;
+  const h = B.filter(b => b && b.kind === 'hotel' && Math.hypot(b.x - 90, b.z - 235) < 70).sort((a, b) => Math.hypot(a.x - 100, a.z - 240) - Math.hypot(b.x - 100, b.z - 240))[0] || B.filter(b => b && b.kind === 'hotel').sort((a, b) => Math.hypot(a.x - 100, a.z - 240) - Math.hypot(b.x - 100, b.z - 240))[0] || home;
+  // A missing building class must never be fatal. Hotels vanished once when the lot table
+  // narrowed past their width threshold, and start() crashed dereferencing one.
+  genBuilding(h); S.rb = h.id; const des = h.lv[0].furn.find(f => f.t === 'reception') || h.lv[0].furn.find(f => f.c) || h.lv[0].furn[0]; if (des) { des.c = 'desk'; S.rk = des.key }
   let n = 0; while (n < 200) { const x = R() * W, z = R() * D; if (!openAt(x, z) || Math.hypot(x - P.x, z - P.z) < 17) continue; const c = 1 + (R() < .3 ? R() * 5 | 0 : 0); for (let k = 0; k < c; k++) { const X = x + R() * 3 - 1.5, Y = z + R() * 3 - 1.5; if (openAt(X, Y)) { newZ(X, Y, 0, R); n++ } } }
   home.pop = 1; P.y = groundY(P.x, P.z, P.lvl); cam.px = P.x; cam.pz = P.z; cam.y = P.y; floor = null; P.dead = 0; S.mode = 'play'; // The title screen parks the clock at 20.5 for its establishing shot, so a fresh run has to
   // claim the small hours back. Morning is the thing you are surviving towards, not where you begin.
@@ -1729,15 +1911,49 @@ if (G.touch) Object.assign(G.set, PRE.balanced);
 // Saved preferences, restored defensively and separately so it can be tested without WebGL.
 // A setting removed from the build must not come back from an older player's localStorage:
 // it lands in G.set with no checkbox behind it and opts() throws, killing boot entirely.
+// SETTINGS SCHEMA. Everything restored from localStorage is validated against what this
+// build actually has, because a saved setting from an older build hung the loader once
+// already: a deleted quality toggle came back, opts() dereferenced its missing checkbox, and
+// boot died before hiding the loading screen. Visible only to players with history.
+//
+// Four holes this closes, all of them ways a stale or future value reaches live code:
+//   1. `pre` was any string — a preset name that no longer exists left O.pre garbage, and
+//      opts() silently picked the wrong light count from it.
+//   2. `res` was any string — a removed option silently failed the <select> assignment and
+//      then fed resize() a value it could not honour.
+//   3. preset application used Object.assign, so ANY key in a preset object landed in G.set —
+//      including non-settings like a pixel cap, which then had no checkbox. This is the exact
+//      shape of the original bug, waiting for the next person to add a field to a preset.
+//   4. no version, so an old payload was indistinguishable from a current one.
+const PREF_V = 3;
+const prefKeys = () => Object.keys(G.set);
+const validPre = p => typeof p === 'string' && Object.prototype.hasOwnProperty.call(PRE, p);
+const validRes = r => {
+  if (typeof r !== 'string') return false;
+  const sel = $('g-res');
+  return !!sel && [...sel.options].some(o => o.value === r);
+};
+// Copy only keys this build knows as settings. Never Object.assign a preset wholesale.
+function applyPreset(name) {
+  if (!validPre(name)) return false;
+  const src = PRE[name];
+  for (const k of prefKeys()) if (k in src) G.set[k] = src[k] ? 1 : 0;
+  O.pre = name;
+  return true;
+}
 function loadPrefs() {
   let g = null; try { g = JSON.parse(localStorage.getItem('marine-gfx-2')) } catch (e) { return }
-  if (!g) return;
-  if (typeof g.pre === 'string') O.pre = g.pre;
-  if (typeof g.res === 'string') O.res = g.res;
-  vol.v = typeof g.v === 'number' ? g.v : .7;
-  if (g.set) for (const k of Object.keys(G.set)) if (k in g.set) G.set[k] = g.set[k] ? 1 : 0;
+  if (!g || typeof g !== 'object') return;
+  // An older payload is read on a best-effort basis; anything it carries is still validated
+  // key by key below, so a version bump never needs a migration table.
+  if (validPre(g.pre)) O.pre = g.pre;
+  if (validRes(g.res)) O.res = g.res;
+  vol.v = typeof g.v === 'number' && isFinite(g.v) ? Math.max(0, Math.min(1, g.v)) : .7;
+  if (g.set && typeof g.set === 'object') {
+    for (const k of prefKeys()) if (k in g.set) G.set[k] = g.set[k] ? 1 : 0;
+  }
 }
-function opts() { G.nl = O.pre === 'full' ? NL : G.touch ? 4 : 6; for (const k in G.set) { const el = $('g-' + k); if (el) el.checked = !!G.set[k] } for (const b of $('pres').children) b.setAttribute('aria-pressed', b.dataset.p === O.pre); $('g-res').value = O.res; try { localStorage.setItem('marine-gfx-2', JSON.stringify({ pre: O.pre, res: O.res, set: G.set, v: vol.v })) } catch (e) { } }
+function opts() { G.nl = O.pre === 'full' ? NL : G.touch ? 4 : 6; for (const k in G.set) { const el = $('g-' + k); if (el) el.checked = !!G.set[k] } for (const b of $('pres').children) b.setAttribute('aria-pressed', b.dataset.p === O.pre); $('g-res').value = O.res; try { localStorage.setItem('marine-gfx-2', JSON.stringify({ v_: PREF_V, pre: O.pre, res: O.res, set: G.set, v: vol.v })) } catch (e) { } }
 function resize() {
   // Cost is total pixels, not pixel ratio, so cap the budget rather than trusting DPR.
   // A retina Mac reports dpr 2, which quadruples the cost of the same window for no visible gain.
@@ -1758,6 +1974,17 @@ function adapt(ms) { // hold the frame rate by trading resolution, a step at a t
 let last = 0, svT = 0;
 function tick(dt) {
   S.t += dt; G.u.uTime.value = S.t;
+  // While the city shells are still being meshed there is nothing worth drawing, and
+  // rendering the title scene every frame steals most of the slice. So drain hard and
+  // return before the render — measured 19.7 s -> under budget, versus 14.3 s if we block
+  // the main thread outright. The page still paints and reports progress, which was the
+  // original complaint: a frozen tab that looks crashed.
+  if (S.mode === 'title' && G.drainCity && !G.cityUploaded) {
+    G.drainCity(260);
+    const el = $('load');
+    if (el && !el.hidden) el.textContent = 'Building the neighborhood… ' + Math.round(G.cityProgress() * 100) + '%';
+    return;
+  }
   if (S.mode === 'title') { S.hour = 20.5; const a = S.t * .02; if (!S.tb) { const b = B.filter(b => b && b.marq && b.on && (b.face === 'S' || b.face === 'E')).sort((a, b) => Math.hypot(a.x - 100, a.z - 220) - Math.hypot(b.x - 100, b.z - 220))[0]; S.tb = uv(b, b.W >> 1, -5) } P.x = S.tb[0] - 1 + Math.sin(a) * 4; P.z = S.tb[1] + 3 + Math.sin(a * 1.3) * 5; P.y = 0; cam.x = P.x; cam.z = P.z; cam.y = 2; cam.zoom = 2.3; G.u.uSee.value = 0; G.pol.fill(99); G.polT.needsUpdate = true; for (const z of Z) { z.ph += dt * 2 } }
   else { G.u.uSee.value = 1; if (S.mode === 'play' && !isOpen('opts') && !isOpen('map')) { if (!S.hold) { S.hour += dt / 150; if (S.hour >= 24) { S.hour -= 24; S.day++ } } streaming(); player(dt); director(dt); flares(dt); creatures(dt); quest(dt); if (P.b) (S.seen ??= {})[P.b] = 1; else if ((S.t * 4 | 0) % 4 === 0) for (const b of B) if (b && b.name && Math.abs(b.x + b.w / 2 - P.x) < 16 && Math.abs(b.z + b.d / 2 - P.z) < 16) (S.seen ??= {})[b.id] = 1; svT += dt; if (svT > 8) { svT = 0; save() } } camera(dt); views(dt); hud(dt); }
   sky(S.hour); const u = G.u; u.uP.value.set(P.x, P.y, P.z); u.uFace.value.set(Math.sin(P.yaw), Math.cos(P.yaw)); u.uFlash.value = 0; u.uMuzz.value = 0; lightsUp(dt); u.uIn.value = P.b && !(floor && floor.L.roof) ? 1 : 0; G.pCo.uniforms.uHurt.value = Math.max(P.hurt * .8, S.mode !== 'title' && P.hp < 35 ? .35 + .15 * Math.sin(S.t * 4) : 0); people(dt); drawGfx(cam, scaleOf());
@@ -1787,7 +2014,16 @@ function boot() {
   G.phase('Reading the settings');
   try { opts() } catch (e) { console.error('opts failed', e) }  // settings must never block the game
   mark('opts'); G.phase('Opening the shutter');
-  $('vol').value = vol.v; $('load').hidden = true; $('go').disabled = false; $('cont').disabled = false;
+  $('vol').value = vol.v;
+  // The city shells are still being meshed on the title loop. Keep the buttons disabled and
+  // report real progress until the queue drains — a disabled button with a percentage is
+  // honest; an enabled one that drops you into an empty city is not.
+  if (G.cityQ && G.cityQ.length) {
+    $('load').hidden = false;
+    G.onCityReady = () => { $('load').hidden = true; $('go').disabled = false; $('cont').disabled = false };
+  } else {
+    $('load').hidden = true; $('go').disabled = false; $('cont').disabled = false;
+  }
   mark('playable'); clearTimeout(stallT);  // only safe to disarm once we are actually playable
   requestAnimationFrame(t => { last = t; loop(t) });
 }
@@ -1804,6 +2040,9 @@ addEventListener('DOMContentLoaded', () => {
 $('stay').onclick=()=>{ $('dead').hidden=true; $('dead').classList.remove('won'); $('stay').hidden=true;
   S.mode='play'; S.q=6; S.endless=1; goal(); say('You watch the boat go. The fog closes behind it.',5) };
 $('g-glow').oninput=e=>{G.bloom=O.bloom=+e.target.value/100};
+// Camera height slider. Live, persisted, applied immediately — the angle only makes sense
+// judged on a dressed street, so it stays adjustable rather than baked.
+$('g-cam').oninput=e=>{setCamDeg(+e.target.value)};
 $('g-hand').onchange=e=>{document.body.classList.toggle('lefty',e.target.value==='left')};
 $('g-pad').oninput=e=>{document.body.style.setProperty('--pad',(+e.target.value/100).toFixed(2))};
 $('g-lab').onchange=e=>{document.body.classList.toggle('labels',e.target.checked)};
@@ -1821,7 +2060,7 @@ document.body.classList.add('labels');
   $('go').onclick = () => { if (S.fresh === false) location.reload(); start(false) }; $('cont').onclick = () => start(true); $('again').onclick = () => location.reload();
   $('bag').addEventListener('click', e => { const b = e.target.closest('button'), li = e.target.closest('li[data-k]'); if (!b) return; const k = li && li.dataset.k; if (b.dataset.i !== undefined) { sel = +b.dataset.i; ui(1) } else if (b.id === 'all') { for (const q of Object.keys(content(near[sel]))) take(q, 1) } else if (b.dataset.a === 'use') use(k); else if (b.dataset.a === 'drop') drop(k); else if (b.dataset.a === 'take') take(k); b.blur() }); $('bag').addEventListener('dblclick', e => { const li = e.target.closest('li[data-k]'); if (li && !e.target.closest('button') && li.dataset.s === 'loot') take(li.dataset.k, 1) });
   for (const [b, p] of [['lootp', 'bag'], ['bbag', 'bag'], ['xbag', 'bag'], ['bmap', 'map'], ['bopt', 'opts'], ['xmap', 'map'], ['xopt', 'opts']]) $(b).onclick = e => { toggle(p); e.currentTarget.blur() }; $('zin').onclick = () => zoomBy(-1); $('zout').onclick = () => zoomBy(1);
-  for (const k in G.set) $('g-' + k).onchange = e => { G.set[k] = e.target.checked ? 1 : 0; O.pre = Object.keys(PRE).find(p => Object.keys(PRE[p]).every(q => PRE[p][q] === G.set[q])) || ''; opts() }; $('pres').onclick = e => { const p = e.target.dataset.p; if (p) { O.pre = p; Object.assign(G.set, PRE[p]); opts() } }; $('g-res').onchange = e => { O.res = e.target.value; rs = 1; resize(); opts() }; $('hr').oninput = e => { S.hour = +e.target.value; $('hrv').textContent = clock() }; $('hold').onchange = e => { S.hold = e.target.checked }; $('vol').oninput = e => { vol.v = +e.target.value; if (master) master.gain.value = vol.v; opts() };
+  for (const k in G.set) $('g-' + k).onchange = e => { G.set[k] = e.target.checked ? 1 : 0; O.pre = Object.keys(PRE).find(p => Object.keys(PRE[p]).every(q => PRE[p][q] === G.set[q])) || ''; opts() }; $('pres').onclick = e => { const p = e.target.dataset.p; if (p && applyPreset(p)) opts() }; $('g-res').onchange = e => { O.res = e.target.value; rs = 1; resize(); opts() }; $('hr').oninput = e => { S.hour = +e.target.value; $('hrv').textContent = clock() }; $('hold').onchange = e => { S.hold = e.target.checked }; $('vol').oninput = e => { vol.v = +e.target.value; if (master) master.gain.value = vol.v; opts() };
   $('hot').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { slot(+b.dataset.n); b.blur() } }); 
   // touch: floating stick on the left (push to the rim to run), action pad on the right, pinch to zoom
   let id = null, ox = 0, oy = 0, pd = 0; const st = $('stick'), kn = $('knob'), dist = t => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY), on = () => { if (!touch.on) { touch.on = true; document.body.classList.add('touch') } };

@@ -1,0 +1,172 @@
+<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Marine Layer · fill rate</title>
+<style>
+ html,body{margin:0;background:#0a0d10;color:#dfe6e8;font:15px/1.5 -apple-system,system-ui,sans-serif}
+ #w{padding:18px;max-width:640px;margin:0 auto}
+ h1{font-size:19px;margin:0 0 4px;letter-spacing:.02em}
+ p{color:#8b979d;margin:0 0 16px;font-size:13px}
+ canvas{width:100%;height:190px;background:#000;border-radius:8px;display:block}
+ button{width:100%;padding:15px;margin:16px 0;font-size:16px;border:0;border-radius:8px;
+   background:#79d6bb;color:#07211c;font-weight:600}
+ button:disabled{background:#2a3a38;color:#6c807c}
+ table{width:100%;border-collapse:collapse;margin-top:14px;font-variant-numeric:tabular-nums}
+ th,td{padding:7px 6px;text-align:right;border-bottom:1px solid #1b2328;font-size:14px}
+ th{color:#7d8a90;font-weight:500;text-align:right}
+ td:first-child,th:first-child{text-align:left}
+ .ok{color:#79d6bb}.warn{color:#f7dd92}.bad{color:#ee4233}
+ #gpu{font-size:12px;color:#6d7a80;margin-top:14px;word-break:break-word}
+ #verdict{margin-top:16px;padding:14px;border-radius:8px;background:#101a1e;font-size:15px;display:none}
+ #verdict b{color:#f7dd92}
+ code{background:#162126;padding:1px 5px;border-radius:4px;font-size:13px}
+</style></head><body><div id=w>
+<h1>Fill rate &amp; post-processing</h1>
+<p>The triangle test found no ceiling, because triangles were never our cost. This one measures
+what is: full-screen shader passes at real resolutions. Takes about 40 seconds. Keep the screen on
+and don't switch apps.</p>
+<canvas id=c></canvas>
+<button id=go>Run the test</button>
+<table id=t><thead><tr><th>test</th><th>ms/frame</th><th>fps</th></tr></thead><tbody></tbody></table>
+<div id=verdict></div>
+<div id=gpu></div>
+</div><script>
+const c=document.getElementById('c'),go=document.getElementById('go'),tb=document.querySelector('#t tbody');
+const vEl=document.getElementById('verdict');
+const gl=c.getContext('webgl2',{antialias:false,powerPreference:'high-performance'});
+const dbg=gl&&gl.getExtension('WEBGL_debug_renderer_info');
+const GPU=gl?(dbg?gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL):'hidden'):'NO WEBGL2';
+// Logical CSS pixels the phone would actually render the game at, and the true device pixels.
+const LOGICAL=innerWidth+'x'+innerHeight, DPR=devicePixelRatio||1;
+const DEVPX=Math.round(innerWidth*DPR)+'x'+Math.round(innerHeight*DPR);
+const DEVMP=(innerWidth*DPR*innerHeight*DPR)/1e6;
+document.getElementById('gpu').textContent =
+  'GPU: '+GPU+' · css '+LOGICAL+' · dpr '+DPR.toFixed(2)+' · device '+DEVPX+' ('+DEVMP.toFixed(2)+' MP)';
+
+// A deliberately representative fragment shader: several texture fetches plus some maths, which
+// is what an AO or bloom pass actually does. Measuring a trivial shader would flatter the device
+// and tell us nothing, which is the mistake the triangle bench made.
+const VS=`#version 300 es
+in vec2 p; out vec2 uv;
+void main(){ uv=p*0.5+0.5; gl_Position=vec4(p,0.0,1.0); }`;
+const FS=`#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D src; uniform float t; uniform int taps;
+void main(){
+  vec3 a=vec3(0.0); vec2 px=vec2(1.0)/vec2(textureSize(src,0));
+  // a blur-style gather, the shape of every post pass we run
+  for(int i=0;i<taps;i++){
+    float f=float(i);
+    vec2 d=vec2(cos(f*2.39996),sin(f*2.39996))*px*(1.0+f*0.7);
+    a+=texture(src,uv+d).rgb;
+  }
+  a/=float(taps);
+  // a little ALU so the pass is not purely bandwidth-bound
+  float g=dot(a,vec3(0.2126,0.7152,0.0722));
+  a=mix(a,vec3(g),0.15*sin(t)*0.5+0.15);
+  o=vec4(a,1.0);
+}`;
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s}
+let prog,quad,uSrc,uT,uTaps;
+function init(){
+  prog=gl.createProgram();
+  gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));
+  gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
+  gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(prog));
+  gl.useProgram(prog);
+  uSrc=gl.getUniformLocation(prog,'src');uT=gl.getUniformLocation(prog,'t');uTaps=gl.getUniformLocation(prog,'taps');
+  quad=gl.createVertexArray();gl.bindVertexArray(quad);
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const l=gl.getAttribLocation(prog,'p');gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,2,gl.FLOAT,false,0,0);
+}
+// An offscreen target at a chosen pixel count, plus a source texture to sample.
+function target(w,h){
+  const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  const fb=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+  return {tex,fb,w,h};
+}
+const wait=()=>new Promise(r=>requestAnimationFrame(r));
+// Measure: run `passes` full-screen passes at `mp` megapixels, `taps` fetches each.
+async function measure(mp,passes,taps,label){
+  const ar=innerWidth/innerHeight;
+  const h=Math.max(64,Math.round(Math.sqrt(mp*1e6/ar))), w=Math.max(64,Math.round(h*ar));
+  const A=target(w,h),B=target(w,h);
+  gl.useProgram(prog);gl.bindVertexArray(quad);gl.uniform1i(uTaps,taps);gl.uniform1i(uSrc,0);
+  gl.activeTexture(gl.TEXTURE0);
+  for(let i=0;i<6;i++){ // warm up: first frames include compile and allocation noise
+    gl.bindFramebuffer(gl.FRAMEBUFFER,B.fb);gl.viewport(0,0,w,h);
+    gl.bindTexture(gl.TEXTURE_2D,A.tex);gl.uniform1f(uT,i*0.1);gl.drawArrays(gl.TRIANGLES,0,3);
+    await wait();
+  }
+  const N=26,t0=[];
+  for(let f=0;f<N;f++){
+    const s=performance.now();
+    for(let p=0;p<passes;p++){
+      const src=(p&1)?B:A, dst=(p&1)?A:B;
+      gl.bindFramebuffer(gl.FRAMEBUFFER,dst.fb);gl.viewport(0,0,w,h);
+      gl.bindTexture(gl.TEXTURE_2D,src.tex);gl.uniform1f(uT,f*0.05+p);
+      gl.drawArrays(gl.TRIANGLES,0,3);
+    }
+    // force the GPU to finish so we time work, not just queue submission
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
+    await wait();
+    t0.push(performance.now()-s);
+  }
+  gl.deleteTexture(A.tex);gl.deleteTexture(B.tex);gl.deleteFramebuffer(A.fb);gl.deleteFramebuffer(B.fb);
+  t0.sort((a,b)=>a-b);
+  const med=t0[t0.length>>1];
+  const cls=med<11?'ok':med<17?'ok':med<33?'warn':'bad';
+  const row=document.createElement('tr');
+  row.innerHTML='<td>'+label+'</td><td class='+cls+'>'+med.toFixed(1)+'</td><td class='+cls+'>'+Math.round(1000/med)+'</td>';
+  tb.appendChild(row);
+  return med;
+}
+go.onclick=async()=>{
+  if(!gl){alert('No WebGL2 on this browser');return}
+  go.disabled=true;go.textContent='Running…';tb.innerHTML='';vEl.style.display='none';
+  try{
+    init();
+    const R={};
+    // One pass at rising resolution: isolates pure fill cost.
+    R.p1_10=await measure(1.0,1,10,'1.0 MP · 1 pass');
+    R.p2_10=await measure(2.0,1,10,'2.0 MP · 1 pass');
+    R.p3_10=await measure(3.1,1,10,'3.1 MP · 1 pass (your screen)');
+    // Rising pass count at our phone cap: this is the real shape of our frame.
+    R.c4=await measure(2.6,4,10,'2.6 MP · 4 passes');
+    R.c8=await measure(2.6,8,10,'2.6 MP · 8 passes');
+    // And the same work at a reduced resolution, which is what the scaler does under load.
+    R.lo4=await measure(1.2,4,10,'1.2 MP · 4 passes');
+    R.lo8=await measure(1.2,8,10,'1.2 MP · 8 passes');
+
+    // Verdict: how many of our passes fit in a 16.7 ms (60fps) budget at each cap?
+    const per=(ms,n)=>ms/n;
+    const budget=16.7;
+    const fit=(msPerPass)=>Math.max(0,Math.floor(budget/msPerPass));
+    const hiPer=per(R.c8,8), loPer=per(R.lo8,8);
+    let html='<b>Reading</b><br>';
+    html+='At 2.6 MP one post pass costs <code>'+hiPer.toFixed(2)+' ms</code>, so '+
+          '<b>'+fit(hiPer)+' passes</b> fit in a 60 fps budget.<br>';
+    html+='At 1.2 MP one pass costs <code>'+loPer.toFixed(2)+' ms</code> → '+
+          '<b>'+fit(loPer)+' passes</b> at 60 fps.<br>';
+    const ratio=(R.p3_10/R.p1_10);
+    html+='Tripling resolution cost <code>'+ratio.toFixed(2)+'x</code> the time '+
+          (ratio>2.4?'(fill-bound, as expected)':'(not fill-bound — something else dominates)')+'.<br><br>';
+    html+='<b>Send Telos this whole screen.</b>';
+    vEl.innerHTML=html;vEl.style.display='block';
+    go.textContent='Done — screenshot this';
+  }catch(e){
+    go.textContent='Failed';
+    vEl.innerHTML='<b>Error</b><br><code>'+String(e.message||e)+'</code>';vEl.style.display='block';
+  }
+};
+</script></body></html>
