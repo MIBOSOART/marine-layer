@@ -1023,14 +1023,29 @@ const PXT = 128 / Math.SQRT2;                        // screen pixels per tile a
 // the core visibility mechanic and makes the hilltops less of a privilege. Small changes only.
 const CAM_DEF = 33;
 const VDIR = new THREE.Vector3();
-let camDeg = CAM_DEF;
+let camDeg = CAM_DEF, camYaw = 0;   // camYaw: 0..3, quarter turns
+// 90-degree snap rotation. Four views only, so depth sorting and the cutaway stay tractable
+// (free rotation would make every facade full 3D). Added because enterable buildings on the
+// far side of a block were invisible from the single fixed view.
 function setCamDeg(d) {
   d = Math.max(26, Math.min(40, isFinite(+d) ? +d : CAM_DEF));
   camDeg = d;
-  const e = d * Math.PI / 180;
-  VDIR.set(-Math.cos(e) * Math.SQRT1_2, -Math.sin(e), -Math.cos(e) * Math.SQRT1_2);
+  applyView();
   try { localStorage.setItem('ml-cam', String(d)) } catch (err) { }
   return d;
+}
+function applyView() {
+  const e = camDeg * Math.PI / 180;
+  const h = Math.cos(e), y = -Math.sin(e);
+  // base horizontal direction is the classic iso diagonal, then turned by quarter turns
+  const a = Math.PI / 4 + camYaw * Math.PI / 2;
+  VDIR.set(-Math.cos(a) * h, y, -Math.sin(a) * h);
+}
+function setCamYaw(q) {
+  camYaw = ((q % 4) + 4) % 4;
+  applyView();
+  try { localStorage.setItem('ml-yaw', String(camYaw)) } catch (err) { }
+  return camYaw;
 }
 // NOTE: do not touch G in here. G is a `const` declared below, and `typeof G` does NOT
 // guard a temporal dead zone — it throws for let/const just like a bare reference does.
@@ -1040,13 +1055,14 @@ setCamDeg((() => {
     return u || localStorage.getItem('ml-cam') || CAM_DEF;
   } catch (e) { return CAM_DEF }
 })());
+setCamYaw((() => { try { return +(localStorage.getItem('ml-yaw') || 0) } catch (e) { return 0 } })());
 const CUTN = 2048, POLN = 512, NL = 8;
 const SHR = matchMedia('(pointer:coarse)').matches ? 1024 : 2048;
 const G = { touch: SHR === 1024, set: { shadows: 1, ao: 1, bloom: 1, fog: 1, grade: 1 }, scale: 1 };
 
 const COMMON = `
 precision highp float;precision highp sampler2D;
-uniform vec3 uSun,uSunC,uSky,uGnd,uP,uFogC; uniform vec2 uFace,uLayer; uniform float uNight,uFlash,uTime,uWet,uFog,uShOn,uZoom,uMuzz,uIn,uSee;
+uniform vec3 uSun,uSunC,uSky,uGnd,uP,uFogC; uniform vec2 uFace,uLayer; uniform float uNight,uFlash,uTime,uWet,uFog,uShOn,uZoom,uMuzz,uIn,uSee,uEdgeD,uEdgeK,uEdgeF;
 uniform sampler2D uShadow,uLM,uPolar,uInt,uNoise,uBld; uniform mat4 uSM; uniform vec4 uIR; uniform vec4 uLP[${NL}],uLC[${NL}],uLD[${NL}]; uniform sampler2D uLPol; uniform float uFY;
 varying vec3 vW,vN; varying vec4 vC; varying vec2 vM;
 vec3 nz(vec2 p){return texture2D(uNoise,p).rgb;}
@@ -1114,6 +1130,13 @@ const FRAG = COMMON + `
 varying float vCut;
 void main(){
   if(vW.y>vCut) discard;
+  // CUT EDGE TREATMENT. A hard slice reads as a technical necessity; Max wants the place where
+  // the building hides away to be part of the art direction. uEdgeD is the band depth in world
+  // units below the cut plane, uEdgeK the strength, uEdgeF how much of it blends to fog colour
+  // rather than simply darkening. All three are live-tunable so the look can be compared in the
+  // build rather than argued about. Computed before lighting so the band affects albedo, which
+  // keeps it from looking like a decal laid over a lit wall.
+  float edge = uEdgeD>0.001 ? smoothstep(uEdgeD,0.0,vCut-vW.y) : 0.0;
   if(vM.x>9.5&&vM.x<10.5){ vec3 an=abs(vN); vec2 q=an.y>.6?vW.xz:an.x>an.z?vW.zy:vW.xy; if(texture2D(uNoise,q*.42).b+.35*texture2D(uNoise,q*1.3).b<.56) discard; if(!gl_FrontFacing){ gl_FragColor=vec4(fogIt(vec3(.03,.045,.02)*(uSky+.1),INTERIOR),0.); return; } }
   bool soft=vM.x>13.5&&vM.x<14.5; if(!gl_FrontFacing&&!soft){ gl_FragColor=vec4(fogIt(vec3(.022,.026,.03)*(.35+uSky*1.6),0.),0.); return; }
   vec3 n=normalize(vN),alb=lin(vC.rgb),em=vec3(0.); if(!gl_FrontFacing) n=-n; float m=floor(vM.x+.5),gl=0.,wet=0.; float fine=smoothstep(2.6,1.2,uZoom);
@@ -1140,7 +1163,13 @@ void main(){
   else if(m==13.){ gl=.45; alb*=.9+.15*N1.r; }
   else if(m==14.){ alb*=.86+.22*nz(t*2.1).b; }
   else if(m==17.){ float e=nz(vW.xz*.9).b+nz(vW.xz*2.7).g*.4; if(e<.62+vC.a*.0) discard; alb=vec3(.13,.008,.006)*(.6+.6*N2.r); gl=1.; }
-  float ins=INTERIOR; if(ins>.5&&abs(n.y)<.5&&texture2D(uBld,(vW.xz+n.xz*.35)/vec2(${W}.,${D}.)).r<.5) ins=0.; vec4 c=light(alb,n,gl,ins,em*(ins>.5?.7:1.)); c.rgb=fogIt(c.rgb,ins); gl_FragColor=vec4(c.rgb,ins>.5?0.:wet*uWet);
+  float ins=INTERIOR; if(ins>.5&&abs(n.y)<.5&&texture2D(uBld,(vW.xz+n.xz*.35)/vec2(${W}.,${D}.)).r<.5) ins=0.; vec4 c=light(alb,n,gl,ins,em*(ins>.5?.7:1.)); c.rgb=fogIt(c.rgb,ins);
+  // Apply the cut-edge band after lighting and fog, so it reads as the building genuinely
+  // dissolving into the night rather than a darker paint on a lit surface. Two terms: a
+  // darkening toward the cut plane, and an optional blend toward the fog colour so the edge
+  // recedes into the same air everything else is hidden by.
+  if(edge>0.001){ float e=edge*uEdgeK; c.rgb=mix(c.rgb,c.rgb*(1.-e),1.-uEdgeF); c.rgb=mix(c.rgb,uFogC,e*uEdgeF); }
+  gl_FragColor=vec4(c.rgb,ins>.5?0.:wet*uWet);
 }`;
 
 const GROUND = COMMON + `
@@ -1272,8 +1301,16 @@ function initGfx(canvas) {
   _p('Marking the buildings'); const bd = new Uint8Array(W * D * 4); for (let i = 0; i < W * D; i++) bd[i * 4] = bm[i] ? 255 : 0; const bt = new THREE.DataTexture(bd, W, D, THREE.RGBAFormat); bt.needsUpdate = true;
   G.intD = new Uint8Array(128 * 128 * 4); G.intT = new THREE.DataTexture(G.intD, 128, 128, THREE.RGBAFormat); G.intT.magFilter = G.intT.minFilter = THREE.LinearFilter;
   _p('Mixing the grain'); const noise = noiseTex(), SR = G.touch ? 1024 : 2048; G.sh = new THREE.WebGLRenderTarget(SR, SR, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }); G.sh.depthTexture = new THREE.DepthTexture(SR, SR, THREE.UnsignedIntType);
-  const u = G.u = { uSun: { value: new THREE.Vector3(0, 1, 0) }, uSunC: { value: new THREE.Vector3() }, uSky: { value: new THREE.Vector3() }, uGnd: { value: new THREE.Vector3() }, uP: { value: new THREE.Vector3() }, uFogC: { value: new THREE.Vector3() }, uFace: { value: new THREE.Vector2(0, 1) }, uLayer: { value: new THREE.Vector2(12.6, 1) }, uNight: { value: 0 }, uFlash: { value: 0 }, uTime: { value: 0 }, uWet: { value: 1 }, uFog: { value: 1 }, uShOn: { value: 1 }, uZoom: { value: 1 }, uMuzz: { value: 0 }, uIn: { value: 0 }, uSee: { value: 1 }, uShadow: { value: G.sh.depthTexture }, uLM: { value: lightMap() }, uPolar: { value: G.polT }, uInt: { value: G.intT }, uNoise: { value: noise }, uBld: { value: bt }, uSM: { value: new THREE.Matrix4() }, uIR: { value: new THREE.Vector4(0, 0, 64, 64) }, uCut: { value: G.cutT }, uXR: { value: xt }, uFY: { value: 0 }, uLPol: { value: G.lpolT }, uLP: { value: Array.from({ length: NL }, () => new THREE.Vector4()) }, uLC: { value: Array.from({ length: NL }, () => new THREE.Vector4()) }, uLD: { value: Array.from({ length: NL }, () => new THREE.Vector4(0, 0, -2, 0)) } };
+  const u = G.u = { uSun: { value: new THREE.Vector3(0, 1, 0) }, uSunC: { value: new THREE.Vector3() }, uSky: { value: new THREE.Vector3() }, uGnd: { value: new THREE.Vector3() }, uP: { value: new THREE.Vector3() }, uFogC: { value: new THREE.Vector3() }, uFace: { value: new THREE.Vector2(0, 1) }, uLayer: { value: new THREE.Vector2(12.6, 1) }, uNight: { value: 0 }, uFlash: { value: 0 }, uTime: { value: 0 }, uWet: { value: 1 }, uFog: { value: 1 }, uShOn: { value: 1 }, uZoom: { value: 1 }, uMuzz: { value: 0 }, uIn: { value: 0 }, uSee: { value: 1 },
+    // Cut-edge look. Depth of the band in world units below the cut plane, its strength, and
+    // how much of it blends to fog colour instead of darkening. Live-tunable: G.edge(d,k,f).
+    uEdgeD: { value: 2.6 }, uEdgeK: { value: 0.78 }, uEdgeF: { value: 0.45 }, uShadow: { value: G.sh.depthTexture }, uLM: { value: lightMap() }, uPolar: { value: G.polT }, uInt: { value: G.intT }, uNoise: { value: noise }, uBld: { value: bt }, uSM: { value: new THREE.Matrix4() }, uIR: { value: new THREE.Vector4(0, 0, 64, 64) }, uCut: { value: G.cutT }, uXR: { value: xt }, uFY: { value: 0 }, uLPol: { value: G.lpolT }, uLP: { value: Array.from({ length: NL }, () => new THREE.Vector4()) }, uLC: { value: Array.from({ length: NL }, () => new THREE.Vector4()) }, uLD: { value: Array.from({ length: NL }, () => new THREE.Vector4(0, 0, -2, 0)) } };
   const mat = (vs, fs, def, side) => new THREE.ShaderMaterial({ uniforms: u, vertexShader: vs, fragmentShader: fs, defines: def, side: side ?? THREE.FrontSide });
+  // Live cut-edge tuning from the console: G.edge(depth, strength, fogBlend).
+  // Presets worth comparing: G.edge(0,0,0) hard slice (the old look) · G.edge(2.6,.78,.45)
+  // default, dissolves into night · G.edge(5,.9,.8) deep and foggy · G.edge(1.2,1,0) a sharp
+  // dark lip, closest to an architectural section drawing.
+  G.edge = (d = 2.6, k = .78, f = .45) => { u.uEdgeD.value = d; u.uEdgeK.value = k; u.uEdgeF.value = f; return { d, k, f } };
   G.mCity = mat(VERT, FRAG, { INTERIOR: '0.' }, THREE.DoubleSide); G.mInt = mat(VERT, FRAG, { INTERIOR: '1.' }, THREE.DoubleSide); G.mGround = mat(VERT, GROUND, {}); G.mChar = mat(CHARV, CHARF, {}, THREE.DoubleSide);
   G.mShadow = new THREE.ShaderMaterial({ vertexShader: 'void main(){gl_Position=projectionMatrix*viewMatrix*vec4(position,1.);}', fragmentShader: 'void main(){gl_FragColor=vec4(1.);}', side: THREE.DoubleSide });
   const sc = G.scene = new THREE.Scene(), cast = G.cast = new THREE.Scene(); G.castM = [];
@@ -1639,8 +1676,12 @@ function bash(z, x1, z1, x2, z2) { for (const id of new Set([bm[z1 * W + x1], bm
 // ---------- player
 function player(dt) {
   if (P.dead) return; let ix = (K.KeyD || K.ArrowRight ? 1 : 0) - (K.KeyA || K.ArrowLeft ? 1 : 0) + touch.x, iy = (K.KeyW || K.ArrowUp ? 1 : 0) - (K.KeyS || K.ArrowDown ? 1 : 0) + touch.y;
-  // W is up the screen, which is diagonal across the tiles
-  let mx = (ix - iy) * Math.SQRT1_2, mz = (-ix - iy) * Math.SQRT1_2; const m = Math.hypot(mx, mz); if (m > 1) { mx /= m; mz /= m }
+  // W is up the screen, which is diagonal across the tiles. With 90-degree snap rotation the
+  // screen axes turn with the camera, so the input vector must turn with it too — otherwise
+  // W walks sideways after a quarter turn and the controls feel broken.
+  let mx = (ix - iy) * Math.SQRT1_2, mz = (-ix - iy) * Math.SQRT1_2;
+  if (camYaw) { const q = camYaw, c = [1, 0, -1, 0][q], s = [0, 1, 0, -1][q], ox = mx, oz = mz; mx = ox * c - oz * s; mz = ox * s + oz * c }
+  const m = Math.hypot(mx, mz); if (m > 1) { mx /= m; mz /= m }
   const aiming = (mouse.r || K.ControlLeft || touch.aim) && !P.act, w = weight(), over = w > cap(); const run = (K.ShiftLeft || K.ShiftRight || (touch.on && m > .95)) && !aiming && !P.sneak && P.en > 3 && !over;
   let sp = m > .05 ? (aiming ? 1.35 : P.sneak ? 1.15 : run ? 4.3 : 2.35) : 0; if (over) sp *= .6; if (P.act) sp *= .0; if (P.hp < 30) sp *= .8; P.grade = 0; if (!P.b && m > .05) { P.grade = hgt(P.x + mx, P.z + mz) - hgt(P.x - mx, P.z - mz); sp *= clamp(1 - P.grade * .9, .62, 1.18) } if (P.sw > 0) sp *= .6;
   const k = 1 - Math.exp(-14 * dt); P.vx = lerp(P.vx, mx * sp, k); P.vz = lerp(P.vz, mz * sp, k); if (Math.abs(P.vx) + Math.abs(P.vz) > .01) move(P, P.vx * dt, P.vz * dt, .24); const v = Math.hypot(P.vx, P.vz);
@@ -1681,7 +1722,39 @@ function views(dt) {
     { const o = { x: TOWER.x - 4.2, z: TOWER.z - 4.2, w: 8.4, d: 8.4, base: hgt(TOWER.x, TOWER.z), H: 29 }; let lim = 1e4; if (Math.abs(o.x - P.x) < 45 && Math.abs(o.z - P.z) < 45) for (const [x, z] of pts.slice(0, 4)) { const s0 = Math.max((o.x - x) / vx, (o.z - z) / vx, 0), s1 = Math.min((o.x + o.w - x) / vx, (o.z + o.d - z) / vx); if (s1 > s0 && P.y + s0 * tn < o.base + o.H) lim = o.base + 1 } cutTo[1000] = lim; cutTo[1001] = b && !roof ? P.y + 1.6 : 1e4 }
     if (b) cutTo[b.id] = roof ? 1e4 : b.base + P.lvl * FH;
     if (floor && !roof) { const L = floor.L, ok = new Uint8Array(L.rooms.length), pr = L.room[(Math.floor(P.z) - b.z) * b.w + Math.floor(P.x) - b.x]; if (pr >= 0) ok[pr] = 1; for (let i = 0; i < L.room.length; i++) if (!ok[L.room[i]]) { const x = b.x + i % b.w + .5, z = b.z + (i / b.w | 0) + .5, d = Math.hypot(x - P.x, z - P.z), a = Math.atan2(z - P.z, x - P.x); if (G.pol[(Math.floor((a / TAU + 1) * n) % n) * 4] > d - .1) ok[L.room[i]] = 1 } const y = b.base + P.lvl * FH; floor.segs.forEach((s, i) => { cutTo[1024 + i] = s.far >= 0 && ok[s.far] ? y + .3 : 1e4 }) } }
-  G.u.uFY.value = b ? b.base + P.lvl * FH : 0; for (let i = 1; i < CUTN; i++) { if (i === 1023) continue; const t = cutTo[i], c = G.cut[i * 4]; if (c === t) continue; const o = i < 1023 ? B[i] : null, top = i > 1023 ? (b ? b.base + P.lvl * FH + FH : 0) : o ? o.base + o.H + (o.kind === 'church' ? 19 : 5) : i >= 1000 && i < 1023 ? 60 : 0; if (i < 1023 && b && i === b.id) { G.cut[i * 4] = t; continue } const a = Math.min(c, top), g = Math.min(t, top), q = lerp(a, g, 1 - Math.exp(-(i > 1023 ? 16 : 9) * dt)); G.cut[i * 4] = Math.abs(q - g) < .03 ? t : q } G.cutT.needsUpdate = true;
+  G.u.uFY.value = b ? b.base + P.lvl * FH : 0;
+  // CUTAWAY FALL. Every building used to ease to its target at one uniform rate, so a whole
+  // block dropped in unison and read as a switch being thrown. Max wanted it "hypnotic, falling
+  // like dominoes, finely tuned to our movement", so the rate is now shaped by three things:
+  //   1. DISTANCE — the building nearest the player moves first and the change sweeps outward,
+  //      which is what makes it read as a wave instead of an event.
+  //   2. SPEED — walking lets the wave linger; running snaps it, so it never lags behind you.
+  //   3. A PER-BUILDING OFFSET from the existing seed, so the wave has grain and no two
+  //      neighbours move in perfect lockstep.
+  // Hot path: 2,048 iterations every frame. No allocation, no Math.hypot, squared distance only.
+  const spd = Math.hypot(P.vx, P.vz), urge = 1 + spd * .55;     // 1 standing .. ~3.4 sprinting
+  for (let i = 1; i < CUTN; i++) {
+    if (i === 1023) continue;
+    const t = cutTo[i], c = G.cut[i * 4];
+    if (c === t) continue;
+    const o = i < 1023 ? B[i] : null;
+    const top = i > 1023 ? (b ? b.base + P.lvl * FH + FH : 0) : o ? o.base + o.H + (o.kind === 'church' ? 19 : 5) : i >= 1000 && i < 1023 ? 60 : 0;
+    if (i < 1023 && b && i === b.id) { G.cut[i * 4] = t; continue }
+    let k = i > 1023 ? 16 : 9;
+    if (o) {
+      // squared distance from the player to the building centre, in tiles
+      const dx = o.x + o.w * .5 - P.x, dz = o.z + o.d * .5 - P.z, d2 = dx * dx + dz * dz;
+      // near buildings lead, far ones trail: full rate inside ~8 tiles, easing to ~0.38x by 34
+      const lead = 1 / (1 + d2 * .0016);
+      // grain, so neighbours never move in lockstep (seed is already per-building)
+      const grain = .86 + ((o.seed >> 7) & 31) * .009;
+      k *= (.34 + .66 * lead) * grain * urge;
+    }
+    const a = Math.min(c, top), g = Math.min(t, top);
+    const q = lerp(a, g, 1 - Math.exp(-k * dt));
+    G.cut[i * 4] = Math.abs(q - g) < .03 ? t : q;
+  }
+  G.cutT.needsUpdate = true;
 }
 
 // ---------- camera
@@ -2030,7 +2103,7 @@ function boot() {
 addEventListener('resize', resize);
 addEventListener('keydown', e => {
   if (e.target.matches && e.target.matches('input,select') && e.code !== 'Escape') return; if (S.mode !== 'play') return; if (['Space', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code) || (e.ctrlKey && /^Key[WASDEFRC]$/.test(e.code))) e.preventDefault(); if (!e.repeat) { if (e.code === 'KeyE') K.eUsed = 0;
-    if (e.code === 'Tab' || e.code === 'KeyI') toggle('bag'); else if (e.code === 'KeyM') toggle('map'); else if (e.code === 'Escape') { if (isOpen('map')) toggle('map', false); else if (isOpen('opts')) toggle('opts', false); else if (isOpen('bag')) toggle('bag', false); else toggle('opts') } else if (e.code === 'KeyC') P.sneak = !P.sneak; else if (e.code === 'KeyF') { if (S.inv.torch) { P.torch = !P.torch; burst(3500, .03, .15); ui() } else say('You have no flashlight') } else if (e.code === 'KeyR') reload(); else if (e.code === 'Space') shove(); else if (e.code === 'KeyQ') { say('“Hey!”'); noise(P.x, P.z, P.lvl, 24); tone(320, 240, .3, .2, 'sawtooth') } else if (e.code === 'Equal') zoomBy(-1); else if (e.code === 'Minus') zoomBy(1); else if (e.code === 'KeyG') { const c = near[sel]; if (c) { for (const k of Object.keys(content(c))) take(k, 1) } } else if (/^Digit[1-5]$/.test(e.code)) slot(+e.code[5] - 1); else if (e.code === 'KeyT') throwFlare(); } K[e.code] = 1;
+    if (e.code === 'Tab' || e.code === 'KeyI') toggle('bag'); else if (e.code === 'KeyM') toggle('map'); else if (e.code === 'Escape') { if (isOpen('map')) toggle('map', false); else if (isOpen('opts')) toggle('opts', false); else if (isOpen('bag')) toggle('bag', false); else toggle('opts') } else if (e.code === 'KeyC') P.sneak = !P.sneak; else if (e.code === 'KeyF') { if (S.inv.torch) { P.torch = !P.torch; burst(3500, .03, .15); ui() } else say('You have no flashlight') } else if (e.code === 'KeyR') reload(); else if (e.code === 'Space') shove(); else if (e.code === 'KeyQ') { say('“Hey!”'); noise(P.x, P.z, P.lvl, 24); tone(320, 240, .3, .2, 'sawtooth') } else if (e.code === 'BracketLeft') { setCamYaw(camYaw - 1); say('View ' + (camYaw + 1) + ' of 4') } else if (e.code === 'BracketRight') { setCamYaw(camYaw + 1); say('View ' + (camYaw + 1) + ' of 4') } else if (e.code === 'Equal') zoomBy(-1); else if (e.code === 'Minus') zoomBy(1); else if (e.code === 'KeyG') { const c = near[sel]; if (c) { for (const k of Object.keys(content(c))) take(k, 1) } } else if (/^Digit[1-5]$/.test(e.code)) slot(+e.code[5] - 1); else if (e.code === 'KeyT') throwFlare(); } K[e.code] = 1;
 });
 addEventListener('keyup', e => { K[e.code] = 0 }); addEventListener('blur', () => { for (const k in K) K[k] = 0; mouse.l = mouse.r = 0 });
 const zoomBy = d => { cam.zi = clamp(cam.zi + d, 0, ZOOMS.length - 1) };
