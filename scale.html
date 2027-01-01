@@ -2,6 +2,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no"><title>Marine Layer · scale street</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html,body{margin:0;height:100%;background:#020304;overflow:hidden;color:#e6ece8;font:14px/1.4 system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none}
+[hidden]{display:none!important}
 #c{position:fixed;inset:0;width:100%;height:100%;display:block}
 button{font:inherit;color:inherit;background:#0b1214d9;border:1px solid #ffffff26;border-radius:10px;min-height:44px;padding:0 14px;cursor:pointer}button.on{border-color:#e0b25c;color:#f0cd86}
 #top{position:fixed;top:calc(10px + env(safe-area-inset-top));right:calc(10px + env(safe-area-inset-right));display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:330px}
@@ -40,7 +41,7 @@ THE SOFTWARE.
 -->
 </head><body><canvas id="c"></canvas>
 <div id="rd"><div id="read"></div><span id="fps"></span></div>
-<div id="top"><button id="bturn" aria-label="Turn the view">Turn</button><button id="btorch" class="on">Torch</button><button id="bgeo">Geometry</button><button id="bpan">Sliders</button></div>
+<div id="top"><button id="bturn" aria-label="Turn the view">Turn</button><button id="btorch" class="on">Torch</button><button id="bwall">Walls: window</button><button id="bgeo">Geometry</button><button id="bpan">Sliders</button><button id="bfull" aria-label="Full screen"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:block"><path d="M2 6V2h4M12 2h4v4M16 12v4h-4M6 16H2v-4"/></svg></button></div>
 <div id="pan" hidden><div id="acts"><button id="pr">Max 2</button><button id="pv">True size</button><button id="po">Today's game</button><button id="cp">Copy</button></div><div id="list"></div></div>
 <div id="stick" hidden><i></i></div><div id="hint"></div>
 <script>
@@ -167,6 +168,17 @@ class MB {
   }
   geo() { const g = new T.BufferGeometry(); g.setAttribute('position', new T.Float32BufferAttribute(this.p, 3)); g.setAttribute('normal', new T.Float32BufferAttribute(this.n, 3)); g.setAttribute('color', new T.Float32BufferAttribute(this.c, 3)); g.setAttribute('uv', new T.Float32BufferAttribute(this.u, 2)); g.setIndex(this.i); return g }
 }
+// Max's wall rule: buildings stay standing. Outside, a soft window follows him through whatever is in front of him.
+// Inside, anything that covers any part of that floor is cut, by following each pixel's sight line down to the room.
+const CUT = { uF: { value: new T.Vector3(.7, .7, .577) }, uRoom: { value: new T.Vector4() }, uRoomY: { value: 0 }, uIn: { value: 0 }, uR: { value: 4.2 } };
+const CUTF = `#include <clipping_planes_fragment>
+{ vec3 cd=vFogW-uP-vec3(0.,1.,0.);float ns=fract(52.9829189*fract(dot(floor(gl_FragCoord.xy),vec2(.06711056,.00583715))));
+ float ce=inversesqrt(1.+uF.z*uF.z);vec3 cv=vec3(uF.x*ce,uF.z*ce,uF.y*ce);float hz=dot(cd.xz,uF.xy),pr=length(cd-cv*dot(cd,cv)),lowy=uIn>.5?uRoomY+.6:-1e4;
+ if(hz>.2&&vFogW.z*uF.y>0.&&vFogW.y>lowy&&1.-smoothstep(uR*.72,uR,pr)>ns)discard;
+ if(uIn>ns&&vFogW.y>uRoomY+.6){ for(int i=0;i<3;i++){ float up=vFogW.y-uRoomY-float(i)*.95;vec2 ft=vFogW.xz-uF.xy*up/uF.z;if(up>0.&&ft.x>uRoom.x&&ft.x<uRoom.y&&ft.y>uRoom.z&&ft.y<uRoom.w)discard; } } }`;
+const cutMat = (k, clip) => { const m = mat(k, clip); m.onBeforeCompile = s => { s.uniforms.uP = U.uP; s.uniforms.uFogA = U.uFogA; Object.assign(s.uniforms, CUT); s.fragmentShader = s.fragmentShader.replace('void main() {', 'uniform vec3 uF;uniform vec4 uRoom;uniform float uRoomY,uIn,uR;\nvoid main() {').replace('#include <clipping_planes_fragment>', CUTF) }; m.customProgramCacheKey = () => 'wallcut'; return m };
+// the same sum in plain code, for the tests
+const cutAt = (x, y, z) => { const f = CUT.uF.value, q = CUT.uRoom.value, ry = CUT.uRoomY.value, inn = CUT.uIn.value > .5, c = 1 / Math.sqrt(1 + f.z * f.z), dx = x - P.x, dy = y - P.y - 1, dz = z - P.z, al = dx * f.x * c + dy * f.z * c + dz * f.y * c; if (dx * f.x + dz * f.y > .2 && z * f.y > 0 && y > (inn ? ry + .6 : -1e4) && Math.sqrt(Math.max(0, dx * dx + dy * dy + dz * dz - al * al)) < CUT.uR.value * .72) return true; if (inn && y > ry + .6) for (const o of [0, .95, 1.9]) { const u = y - ry - o, X = x - f.x * u / f.z, Z = z - f.y * u / f.z; if (u > 0 && X > q.x && X < q.y && Z > q.z && Z < q.w) return true } return false };
 const shade = (c, k) => '#' + new T.Color(c).multiplyScalar(k).getHexString();
 
 // ---------- the street
@@ -175,7 +187,7 @@ const g = x => x * S.grade / 100;                       // ground height
 const PAINT = ['#8d9a8c', '#a88f6f', '#7d8f9c', '#a57f74', '#b0a68c', '#6f8580', '#94808f', '#9c9a90'], BRICK = ['#8a4a38', '#7a4536', '#935a42'];
 const P = { x: 16, z: 1.5, y: 0, vx: 0, vz: 0, yaw: 0, ph: 0, torch: true, h: null };
 const blankPlane = () => new T.Plane(new T.Vector3(0, -1, 0), 1e3);
-function part(h, b, near) { if (!b.p.length) return null; const pl = blankPlane(), m = new T.Mesh(b.geo(), mat(b.k, pl)); m.castShadow = m.receiveShadow = true; world.add(m); const q = { m, pl, to: 1e3, near }; h.parts.push(q); return q }
+function part(h, b, near) { if (!b.p.length) return null; const pl = blankPlane(), m = new T.Mesh(b.geo(), cutMat(b.k, pl)); m.castShadow = m.receiveShadow = true; world.add(m); const q = { m, pl, to: 1e3, near }; h.parts.push(q); return q }
 function build() {
   if (world) { scene.remove(world); world.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material && o.material !== glowM) [].concat(o.material).forEach(m => m.dispose()) }) }
   world = new T.Group(); scene.add(world); H = []; solids = []; const N = Math.max(4, Math.round(4 * S.street / S.hw)), half = S.street / 2, kerb = .15; L = N * S.hw;
@@ -184,7 +196,7 @@ function build() {
   strip(road, -rw, rw, 0, '#6d7072'); for (const s of [-1, 1]) { strip(pv, s * rw, s * half, kerb, '#8f8d85'); pv.quad([x0, g(x0), s * rw], [x1, g(x1), s * rw], [x1, g(x1) + kerb, s * rw], [x0, g(x0) + kerb, s * rw], [0, 0, -s], '#77756e'); strip(road, s * half, s * (half + S.hd + 14), .02, '#3a403a') }
   for (let x = 2; x < L; x += 5) road.quad([x, g(x) + .012, -.07], [x + 2.4, g(x + 2.4) + .012, -.07], [x + 2.4, g(x + 2.4) + .012, .07], [x, g(x) + .012, .07], [0, 1, 0], '#b59a55');
   for (const m of [road, pv]) { const o = new T.Mesh(m.geo(), mat(m.k)); o.receiveShadow = true; world.add(o) }
-  const base = new MB('brick'), slab = new MB('plain'), r = rng(77);
+  const base = { brick: new MB('brick'), plaster: new MB('plaster') }, slab = new MB('plain'), r = rng(77);
   for (const s of [-1, 1]) for (let i = 0; i < N; i++) house(s, i, N, base, slab, r);
   // things on the street
   const st = new MB('plain'), park = (x, s, kind, c, flip) => { const q = CARS[kind], k = S.car, z = s * (rw - .3 - q.W * k / 2), o = new T.Group(), m = carMesh(kind, c); m.rotation.y = flip ? Math.PI : 0; o.add(m); o.scale.setScalar(k); o.position.set(x, g(x), z); o.rotation.z = Math.atan(S.grade / 100); world.add(o); const l = q.L * k / 2 * Math.cos(o.rotation.z); solids.push({ x0: x - l, x1: x + l, z0: z - q.W * k / 2, z1: z + q.W * k / 2, low: 1, car: kind }) };
@@ -192,7 +204,7 @@ function build() {
   for (let i = 0; i < 90; i++) { const x = r() * L, z = (r() * 2 - 1) * half, q = .06 + r() * .16, y = g(x) + (Math.abs(z) > rw ? kerb : 0) + .015; st.quad([x - q, y - q * S.grade / 100, z - q * .7], [x + q, y + q * S.grade / 100, z - q * .5], [x + q * .8, y + q * .8 * S.grade / 100, z + q * .7], [x - q, y - q * S.grade / 100, z + q * .6], [0, 1, 0], ['#a9a392', '#6e6a5e', '#8c7a58', '#3f4a3c'][r() * 4 | 0]) }
   lampSpots.length = 0; for (const [x, s] of [[L * .09, 1], [L * .5, -1]]) { const z = s * (rw + .35), y = g(x) + kerb; st.box(x - .07, y, z - .07, x + .07, y + 3.9, z + .07, '#27332f'); st.box(x - .1, y, z - .1, x + .1, y + .7, z + .1, '#1f2926'); st.box(x - .2, y + 3.8, z - .2, x + .2, y + 4.2, z + .2, '#d8b070'); lampSpots.push([x, y + 3.75, z, 0xffb061, 1.5]); solids.push({ x0: x - .1, x1: x + .1, z0: z - .1, z1: z + .1, low: 1 }) }
   { const x = L * .72, z = -rw + 2.6, y = g(x); st.box(x - .3, y, z - .3, x + .3, y + .9, z + .3, '#4b2d20', '#1b1512'); lampSpots.push([x, y + 1.5, z, 0xff6a22, 1.7]); solids.push({ x0: x - .3, x1: x + .3, z0: z - .3, z1: z + .3, low: 1 }) }
-  for (const m of [base, slab, st]) { const o = new T.Mesh(m.geo(), mat(m.k)); o.castShadow = o.receiveShadow = true; world.add(o) }
+  for (const m of [...Object.values(base), slab, st]) { const o = new T.Mesh(m.geo(), (m === st ? mat : cutMat)(m.k)); o.name = m === st ? '' : 'foot'; o.castShadow = o.receiveShadow = true; world.add(o) }
   const e = H.find(h => h.open); lampSpots.push([e.dx, e.fl + S.door + .35, e.front + .7, 0xffa04a, 1.6], [e.x0 + S.hw * .4, e.fl + Math.min(2.2, S.floor - .3), e.front - S.hd * .3, 0xffa357, .9]);
   lampSpots.forEach((q, i) => { lamps[i].position.set(q[0], q[1], q[2]); lamps[i].color.set(q[3]); halos[i].position.set(q[0], q[1], q[2]); halos[i].material.color.set(q[3]); halos[i].scale.setScalar(i === 4 ? .01 : i === 2 ? 3.4 : 2.4) });
   // overlay: street squares, a chain of overlapping circles (vesica piscis), house thirds, tile grid
@@ -206,9 +218,10 @@ function build() {
 function house(s, i, N, base, slab, r) {
   const x0 = i * S.hw, x1 = x0 + S.hw, front = s * S.street / 2, back = front + s * S.hd, out = -s, open = s < 0 && i === Math.min(3, N - 1);
   // The rule from the hillside reference: the floor is LEVEL and sits at the uphill edge. The brick base makes up the drop, so nothing sinks or floats.
-  const fl = g(x1) + .17, n = open ? 3 : 2 + (r() * 3 | 0), top = fl + n * S.floor, lowG = g(x0), brick = !open && r() < .3, k = brick ? 'brick' : r() < .25 ? 'plaster' : 'siding', col = open ? '#9fb0a6' : brick ? BRICK[r() * 3 | 0] : PAINT[r() * PAINT.length | 0], foot = shade(col, .42), trim = brick ? '#a59c8a' : '#c9c3b2';
+  const fl = g(x1) + .17, n = open ? 3 : 2 + (r() * 3 | 0), top = fl + n * S.floor, lowG = g(x0), brick = !open && r() < .3, k = brick ? 'brick' : r() < .25 ? 'plaster' : 'siding', col = open ? '#9fb0a6' : brick ? BRICK[r() * 3 | 0] : PAINT[r() * PAINT.length | 0], foot = shade(col, .8), trim = brick ? '#a59c8a' : '#c9c3b2';
   const h = { x0, x1, z0: Math.min(front, back), z1: Math.max(front, back), front, fl, top, parts: [], open, s, low: lowG - 1 }; H.push(h); const dw = S.door * .46, dx = h.dx = x1 - .35 - dw / 2;
-  base.box(x0 + .02, lowG - 1, front - s * .05, x1 - .02, fl - .01, back, '#7d5344', '#38291f'); if (fl - .17 - lowG > 1.5) { const gh = Math.min(2.2, fl - lowG - .25), gx = x0 + .35; slab.box(gx, lowG, front + out * .04, gx + Math.min(2.5, S.hw * .42), lowG + .1 + gh, front + out * .1, '#77736a', '#3b3831') }
+  { const bk = brick ? 'brick' : 'plaster', b = base[bk], deep = Math.max(1.6, fl - lowG); // the wall carried down: flush, own colour, grime gathering only near the street
+    const y1 = fl + .002, ym = lowG + Math.min(1.1, deep * .5); b.box(x0 + .01, ym, front, x1 - .01, y1, back, foot, shade(col, .66)); b.box(x0 + .01, lowG - 1, front, x1 - .01, ym, back, shade(col, .66), shade(col, .22)); slab.box(x0 + .01, fl - .1, front, x1 - .01, fl + .03, front + out * .07, trim, shade(trim, .6)) } if (fl - .17 - lowG > 1.5) { const gh = Math.min(2.2, fl - lowG - .25), gx = x0 + .35; slab.box(gx, lowG, front + out * .04, gx + Math.min(2.5, S.hw * .42), lowG + .1 + gh, front + out * .1, '#77736a', '#3b3831') }
   slab.quad([x0 + .05, fl, h.z0 + .05], [x1 - .05, fl, h.z0 + .05], [x1 - .05, fl, h.z1 - .05], [x0 + .05, fl, h.z1 - .05], [0, 1, 0], open ? '#8a6242' : '#2a2724');
   { const gy = g(dx) + .15; slab.box(dx - dw / 2 - .15, gy - .6, front, dx + dw / 2 + .15, fl, front + out * .55, '#8a877d', '#4a4842'); if (fl - gy > .2) slab.box(dx - dw / 2 - .15, gy - .6, front, dx + dw / 2 + .15, (fl + gy) / 2, front + out * .9, '#7d7a70', '#44423c') }
   const tr = new MB('plain'), win = (X, w, y, hh) => { const lit = !open && r() < .07; tr.box(X - w / 2 - .09, y - .1, front, X + w / 2 + .09, y + hh + .12, front + out * .07, trim, shade(trim, .6)); tr.box(X - w / 2, y, front, X + w / 2, y + hh, front + out * .09, lit ? '#ffc27a' : '#0e1519'); tr.box(X - w / 2, y + hh / 2 - .03, front, X + w / 2, y + hh / 2 + .03, front + out * .11, trim); tr.box(X - w / 2 - .16, y - .17, front, X + w / 2 + .16, y - .08, front + out * .2, trim, shade(trim, .5)); if (!open && r() < .16) for (let b = 0; b < 3; b++) tr.box(X - w / 2 - .15, y + .1 + b * hh / 3, front, X + w / 2 + .15, y + .32 + b * hh / 3, front + out * .15, '#6b5238', '#4a3826') };
@@ -272,16 +285,17 @@ function move(o, dx, dz, r) { const a = !hit(o.x + dx, o.z, r), b = !hit(o.x, o.
 function rayD(x, z, dx, dz, max, skipLow) { let d = max; for (const s of solids) { if (skipLow && s.low) continue; const a = (s.x0 - x) / dx, b = (s.x1 - x) / dx, c = (s.z0 - z) / dz, e = (s.z1 - z) / dz, n = Math.max(Math.min(a, b), Math.min(c, e)), f = Math.min(Math.max(a, b), Math.max(c, e)); if (f > Math.max(n, 0) && n > 0 && n < d) d = n } return d }
 
 // ---------- camera and the walls that step aside
-let yaw = 0, yawA = 0; const VIEW = { fx: .7, fz: .7, rx: .7, rz: -.7 }, C = { x: P.x, y: 0, z: P.z };
+let yaw = 0, yawA = 0, wallMode = 0; const VIEW = { fx: .7, fz: .7, rx: .7, rz: -.7 }, C = { x: P.x, y: 0, z: P.z };
 function camera(dt, snap) {
   yawA = snap ? yaw : lerp(yawA, yaw, 1 - Math.exp(-7 * dt)); const a = Math.PI / 4 + yawA * Math.PI / 2, q = Math.PI / 4 + yaw * Math.PI / 2, e = S.elev * Math.PI / 180; VIEW.fx = Math.cos(q); VIEW.fz = Math.sin(q); VIEW.rx = Math.sin(q); VIEW.rz = -Math.cos(q);
   const k = snap ? 1 : 1 - Math.exp(-S.follow * dt), lx = Math.sin(P.yaw) * S.lead, lz = Math.cos(P.yaw) * S.lead; C.x = lerp(C.x, P.x + lx, k); C.z = lerp(C.z, P.z + lz, k); C.y = lerp(C.y, P.y + 1, k);
   const ar = innerWidth / innerHeight, hh = S.view / Math.sqrt(ar) / 2, hw = hh * ar; cam.left = -hw; cam.right = hw; cam.top = hh; cam.bottom = -hh; cam.updateProjectionMatrix(); cam.position.set(C.x + Math.cos(a) * Math.cos(e) * 150, C.y + Math.sin(e) * 150, C.z + Math.sin(a) * Math.cos(e) * 150); cam.lookAt(C.x, C.y, C.z); cam.updateMatrixWorld();
 }
 function walls(dt, snap) {
+  { const a = Math.PI / 4 + yawA * Math.PI / 2, h = P.h; CUT.uF.value.set(Math.cos(a), Math.sin(a), Math.tan(S.elev * Math.PI / 180)); if (h) { CUT.uRoom.value.set(h.x0 + .25, h.x1 - .25, h.z0 + .25, h.z1 - .25); CUT.uRoomY.value = h.fl } CUT.uIn.value = snap ? +!!h : lerp(CUT.uIn.value, h ? 1.02 : -.02, 1 - Math.exp(-9 * dt)) }
   const { fx, fz, rx, rz } = VIEW, tn = Math.tan(S.elev * Math.PI / 180), w = (cam.right - cam.left) / 2 + 2, pts = [[P.x, P.z], [P.x - fx * 2, P.z - fz * 2]]; if (!P.h) for (let k = 3; k <= w; k += 3) for (const s of [-k, k]) { const x = P.x + rx * s, z = P.z + rz * s; if (Math.abs(z) < S.street / 2) pts.push([x, z]); const zz = clamp(z, -S.street / 2 + .5, S.street / 2 - .5); pts.push([P.x + s * .8, zz]) }
-  for (const h of H) { let cut = false; if (h !== P.h && (P.h || h.s * fz > 0)) for (const [x, z] of pts) { const a = (h.x0 - x) / fx, b = (h.x1 - x) / fx, c = (h.z0 - z) / fz, d = (h.z1 - z) / fz, s0 = Math.max(Math.min(a, b), Math.min(c, d), 0), s1 = Math.min(Math.max(a, b), Math.max(c, d)); if (s1 > s0 && P.y + s0 * tn < h.top + 1) cut = true }
-    for (const q of h.parts) { let t = h.top + 3; if (h === P.h) t = q === h.upper || q.up ? h.fl - 2 : q.near === 'mid' ? h.fl + .9 : q.near && q.near[0] * fx + q.near[1] * fz > 0 ? h.fl + .55 : h.fl + S.floor - .15; else if (cut) t = q === h.upper || q.up ? h.fl - 2 : h.fl + .8; const c = Math.min(q.pl.constant, h.top + 3); q.pl.constant = snap ? t : lerp(c, t, 1 - Math.exp(-dt * 11 / (1 + Math.abs((h.x0 + h.x1) / 2 - P.x) * .07))) } }
+  for (const h of H) { let cut = false; if (wallMode && !P.h && h.s * fz > 0) for (const [x, z] of pts) { const a = (h.x0 - x) / fx, b = (h.x1 - x) / fx, c = (h.z0 - z) / fz, d = (h.z1 - z) / fz, s0 = Math.max(Math.min(a, b), Math.min(c, d), 0), s1 = Math.min(Math.max(a, b), Math.max(c, d)); if (s1 > s0 && P.y + s0 * tn < h.top + 1) cut = true }
+    for (const q of h.parts) { let t = h.top + 3; if (h === P.h) t = q === h.upper || q.up ? h.fl - 2 : q.near === 'mid' ? h.fl + .9 : q.near && q.near[0] * fx + q.near[1] * fz > 0 ? h.fl + .55 : h.fl + S.floor - .15; else if (cut) t = h.fl + S.floor; const c = Math.min(q.pl.constant, h.top + 3); q.pl.constant = snap ? t : lerp(c, t, 1 - Math.exp(-dt * 11 / (1 + Math.abs((h.x0 + h.x1) / 2 - P.x) * .07))) } }
 }
 
 // ---------- input
@@ -293,7 +307,10 @@ $('c').addEventListener('touchstart', e => { e.preventDefault(); mouse.used = 0;
 $('c').addEventListener('touchmove', e => { e.preventDefault(); const a = [...e.targetTouches]; if (pinch && a.length === 2) { const d = Math.hypot(a[0].clientX - a[1].clientX, a[0].clientY - a[1].clientY); set('view', S.view * pinch / d); pinch = d; return } for (const t of e.changedTouches) { const f = fing[t.identifier]; if (!f) continue; let x = (t.clientX - f.x) / 48, y = (f.y - t.clientY) / 48; const l = Math.hypot(x, y); if (l > 1) { x /= l; y /= l } if (f.left) { tch.x = l > .15 ? x : 0; tch.y = l > .15 ? y : 0; st.firstChild.style.transform = `translate(${x * 34}px,${-y * 34}px)` } else if (l > .25) { tch.ax = x; tch.ay = y } } }, { passive: false });
 const end = e => { for (const t of e.changedTouches) { const f = fing[t.identifier]; if (f && f.left) { tch.x = tch.y = 0; st.hidden = true; st.firstChild.style.transform = '' } else tch.ax = tch.ay = 0; delete fing[t.identifier] } pinch = 0 }; $('c').addEventListener('touchend', end); $('c').addEventListener('touchcancel', end);
 const flip = () => { P.torch = !P.torch; $('btorch').classList.toggle('on', P.torch) };
-$('bturn').onclick = e => { yaw++; e.currentTarget.blur() }; $('btorch').onclick = e => { flip(); e.currentTarget.blur() }; $('bgeo').onclick = e => { geoLines.visible = !geoLines.visible; $('bgeo').classList.toggle('on', geoLines.visible); readout(); e.currentTarget.blur() }; $('bpan').onclick = e => { $('pan').hidden = !$('pan').hidden; $('bpan').classList.toggle('on', !$('pan').hidden); e.currentTarget.blur() };
+// full screen: hides the browser bars. Hidden where the browser has no such feature (iPhone).
+{ const d = document, el = d.documentElement, b = $('bfull'), go = el.requestFullscreen || el.webkitRequestFullscreen, out = d.exitFullscreen || d.webkitExitFullscreen, cur = () => d.fullscreenElement || d.webkitFullscreenElement, sync = () => { b.classList.toggle('on', !!cur()); b.setAttribute('aria-label', cur() ? 'Leave full screen' : 'Full screen'); size() };
+  if (!go) b.hidden = true; b.onclick = async () => { b.blur(); try { await (cur() ? out.call(d) : go.call(el, { navigationUI: 'hide' })) } catch (e) { $('hint').textContent = 'This browser blocked full screen'; $('hint').style.opacity = 1; setTimeout(() => $('hint').style.opacity = 0, 3000) } }; d.addEventListener('fullscreenchange', sync); d.addEventListener('webkitfullscreenchange', sync) }
+$('bwall').onclick = e => { wallMode = 1 - wallMode; e.currentTarget.textContent = wallMode ? 'Walls: low' : 'Walls: window'; e.currentTarget.blur() }; $('bturn').onclick = e => { yaw++; e.currentTarget.blur() }; $('btorch').onclick = e => { flip(); e.currentTarget.blur() }; $('bgeo').onclick = e => { geoLines.visible = !geoLines.visible; $('bgeo').classList.toggle('on', geoLines.visible); readout(); e.currentTarget.blur() }; $('bpan').onclick = e => { $('pan').hidden = !$('pan').hidden; $('bpan').classList.toggle('on', !$('pan').hidden); e.currentTarget.blur() };
 
 // ---------- sliders
 const row = {}; let reT = 0; const fmt = (q, v) => (q[4] >= 1 ? v.toFixed(0) : v.toFixed(2)) + (q[7] ? (/[°%]/.test(q[7]) ? '' : ' ') + q[7] : '');
@@ -320,13 +337,14 @@ let time = 0; function tick(dt, snap) {
   const am = 1 - S.dark; hemi.intensity = .1 + am * .5 + am * am * 1.6; moon.intensity = .1 + am * 1.5; U.uFogA.value = S.fog * S.fog * .16; U.uP.value.set(P.x, P.y, P.z); lamps.forEach((l, i) => { const fl = i === 2 ? .78 + .14 * Math.sin(time * 11) + .08 * Math.sin(time * 23) : i === 1 ? (Math.sin(time * 2.1) > .93 ? .35 : 1) : 1; l.intensity = S.lamp * (lampSpots[i] ? lampSpots[i][4] : 0) * 2.6 * fl; l.distance = S.pool * (i === 4 ? .7 : 1); halos[i].material.opacity = Math.min(1, S.lamp * .6 * fl) });
   // the infected shuffle, and turn towards a torch that finds them
   for (const z of ZS) { const qx = z.x - P.x, qz = z.z - P.z, d = Math.hypot(qx, qz) || 1, c = (qx * dx + qz * dz) / d, lit = P.torch && d < S.tr * .85 && c > Math.cos(half) && rayD(X, Z, (z.x - X) || 1e-6, (z.z - Z) || 1e-6, 1, true) >= 1; if (lit) z.al = 4; z.al = Math.max(0, (z.al || 0) - dt); const want = z.al > 0 ? Math.atan2(-qx, -qz) : z.yaw + Math.sin(time * .3 + z.ph) * .01; z.yaw += adiff(want, z.yaw) * (1 - Math.exp(-3 * dt)); const s = d < 1.3 ? 0 : z.al > 0 ? S.zs * 1.6 : S.zs * .35; if (s && !move(z, Math.sin(z.yaw) * s * dt, Math.cos(z.yaw) * s * dt, .24) && !z.al) z.yaw += 2 * dt; z.ph += s * dt * 3; z.y = stand(z.x, z.z); z.o.position.set(z.x, z.y, z.z); z.o.rotation.set(0, z.yaw, Math.sin(z.ph) * .05); const w = Math.sin(z.ph) * .35 * Math.min(1, s); z.o.legs[0].rotation.x = w; z.o.legs[1].rotation.x = -w; z.o.eyes.visible = lit }
-  R.render(scene, cam);
+  if (!window.__t || !window.__t.dry) R.render(scene, cam);
 }
 let rs = 1, slow = 0, ms = 0; function size() { const px = Math.min(devicePixelRatio || 1, Math.sqrt((coarse ? 2.3e6 : LITE ? 1e6 : 1.6e6) / (innerWidth * innerHeight))) * rs; R.setPixelRatio(Math.max(.75, px)); R.setSize(innerWidth, innerHeight, false) } addEventListener('resize', size);
 // Every house must be level, never sunk into the hill and never floating above it.
 function audit() { let sunk = 0, gap = 0, worstStep = 0; for (const h of H) { for (let i = 0; i <= 10; i++) { const y = g(lerp(h.x0, h.x1, i / 10)); if (y > h.fl) sunk++; if (y < h.low) gap++ } worstStep = Math.max(worstStep, h.fl - g(h.dx) - .15) } const q = S.body; return { door: +(S.door / q).toFixed(2), storey: +(S.floor / q).toFixed(2), perStreet: +(S.street / S.hw).toFixed(2), share: +(100 * q * Math.cos(S.elev * Math.PI / 180) / (cam.top - cam.bottom)).toFixed(1), houses: H.length, sunk, gap, worstStep: +worstStep.toFixed(2) } }
+function sight(pts) { world.updateMatrixWorld(true); const f = CUT.uF.value, rc = new T.Raycaster(), d = new T.Vector3(f.x, f.z, f.y).normalize(), ms = []; for (const h of H) for (const q of h.parts) ms.push(Object.assign(q.m, { _q: q, _h: h })); world.children.forEach(o => { if (o.name === 'foot') ms.push(o) }); let hid = 0, stub = 0; const where = []; pts.forEach((p, pi) => { rc.set(new T.Vector3(...p), d); const b = rc.intersectObjects(ms).filter(i => i.distance > .02 && !(i.object._q && i.point.y > i.object._q.pl.constant) && !cutAt(i.point.x, i.point.y, i.point.z)); if (b.length) b.every(i => P.h && i.point.y < P.h.fl + .95 && i.point.x > P.h.x0 - .6 && i.point.x < P.h.x1 + .6 && i.point.z > P.h.z0 - 1 && i.point.z < P.h.z1 + 1) ? stub++ : (hid++, where.push([pi % 3, ...p.map(v => +v.toFixed(1)), b[0].object._q ? 'wall' : 'step/base', +b[0].distance.toFixed(2)])) }); return { n: pts.length, hid, stub, where } }
 size(); build(); P.yaw = 1.25; tick(.001, true); $('hint').textContent = coarse ? 'Left thumb moves. Right thumb aims the torch. Pinch to zoom.' : 'WASD to move, Shift to run, mouse aims the torch, [ and ] turn, F torch, G geometry'; setTimeout(() => $('hint').style.opacity = 0, 9000);
-let last = 0, fr = 0; window.__t = { S, P, get solids() { return solids }, get H() { return H }, ZS, set, use, audit, tick, build, info: () => R.info.render, turn: () => { yaw++ }, hold: false };
+let last = 0, fr = 0; window.__t = { S, P, sight, cutAt, get solids() { return solids }, get H() { return H }, ZS, set, use, audit, tick, build, info: () => R.info.render, turn: () => { yaw++ }, hold: false };
 requestAnimationFrame(function f(t) { requestAnimationFrame(f); if (window.__lost || (LITE && t - last < 31)) return; const raw = (t - last) / 1000, dt = clamp(raw, .001, .05); last = t; if (document.hidden || window.__t.hold) return; if (raw > 0 && raw < 3) ms = ms ? lerp(ms, raw, .05) : raw; slow = raw > (LITE ? .045 : .024) ? slow + 1 : Math.max(0, slow - 1); if (slow > 50 && rs > .6) { rs -= .1; slow = 0; size() } if ((fr++ % 40) === 0) $('fps').textContent = (1 / (ms || 1)).toFixed(0) + ' fps'; tick(dt) });
 
 </script></body></html>
