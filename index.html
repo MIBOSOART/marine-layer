@@ -149,7 +149,7 @@ THE SOFTWARE.
   </div>
   <div class="where"><b id="plc"></b><span id="when"><span id="clk"></span><i>&middot;</i><span id="day"></span></span></div>
   <div id="goal" hidden><b id="gt"></b><span id="gs"></span></div>
-  <div class="tr"><div class="sys"><button id="bbag" title="Bag · Tab" aria-label="Bag" data-ic="bag"></button><button id="bmap" title="Objectives and map · M" aria-label="Objectives and map" data-ic="map"></button><button id="bopt" title="Settings · Esc" aria-label="Graphics and sound" data-ic="gear"></button></div></div>
+  <div class="tr"><div class="sys"><button id="bview" title="Turn the view · [ ]" aria-label="Turn the view" data-ic="turn"></button><button id="bbag" title="Bag · Tab" aria-label="Bag" data-ic="bag"></button><button id="bmap" title="Objectives and map · M" aria-label="Objectives and map" data-ic="map"></button><button id="bopt" title="Settings · Esc" aria-label="Graphics and sound" data-ic="gear"></button></div></div>
   <div id="msg" role="status"></div><div id="act" hidden><span id="actn"></span><div class="bar"><i id="actb"></i></div></div>
   <div id="bag" hidden>
     <div class="pan" id="carry"><header><h2>Carrying</h2><span id="iw"></span><button id="xbag">Close</button></header><div class="bar"><i id="iwb"></i></div><ul id="ilist"></ul></div>
@@ -928,7 +928,7 @@ function floorMesh(b, l) {
   const T = .065;
   const wallSeg = (x, z, ns, e) => {
     const A = ns ? (z ? L.room[(z - 1) * w + x] : -1) : (x ? L.room[z * w + x - 1] : -1), C = ns ? (z < d ? L.room[z * w + x] : -1) : (x < w ? L.room[z * w + x] : -1);
-    const id = 1024 + segs.length; if (e !== RAIL) segs.push({ far: A, near: C, x: b.x + x + (ns ? .5 : 0), z: b.z + z + (ns ? 0 : .5) }); mb.cid = e === RAIL ? 1023 : Math.min(id, 2047);
+    const id = 1024 + segs.length; if (e !== RAIL) segs.push({ ns, far: A, near: C, x: b.x + x + (ns ? .5 : 0), z: b.z + z + (ns ? 0 : .5) }); mb.cid = e === RAIL ? 1023 : Math.min(id, 2047);
     const o = ns ? (z === 0 ? T : z === d ? -T : 0) : (x === 0 ? T : x === w ? -T : 0);
     const put = (a0, a1, y0, y1, t, cA, cC, mf) => { // a runs along the wall
       const X = b.x + x, Z = b.z + z, tp = '#23211f', mA = mf ?? wm(A), mat = mf ?? wm(C);
@@ -1023,6 +1023,11 @@ const PXT = 128 / Math.SQRT2;                        // screen pixels per tile a
 // the core visibility mechanic and makes the hilltops less of a privilege. Small changes only.
 const CAM_DEF = 33;
 const VDIR = new THREE.Vector3();
+// The one source of truth for "which way is the camera". fx,fz: unit ground vector from the
+// player TOWARD the camera. rx,rz: screen right. sin,cos,tan: camera elevation. Everything that
+// depends on the view (cutaway, cursor, markers, input) reads this; never write a literal
+// diagonal or a literal 30 degrees, because both are only true for view 1 of 4.
+const VIEW = { fx: Math.SQRT1_2, fz: Math.SQRT1_2, rx: Math.SQRT1_2, rz: -Math.SQRT1_2, sin: .5, cos: .866, tan: .577 };
 let camDeg = CAM_DEF, camYaw = 0;   // camYaw: 0..3, quarter turns
 // 90-degree snap rotation. Four views only, so depth sorting and the cutaway stay tractable
 // (free rotation would make every facade full 3D). Added because enterable buildings on the
@@ -1040,6 +1045,8 @@ function applyView() {
   // base horizontal direction is the classic iso diagonal, then turned by quarter turns
   const a = Math.PI / 4 + camYaw * Math.PI / 2;
   VDIR.set(-Math.cos(a) * h, y, -Math.sin(a) * h);
+  VIEW.fx = Math.cos(a); VIEW.fz = Math.sin(a); VIEW.rx = Math.sin(a); VIEW.rz = -Math.cos(a);
+  VIEW.sin = Math.sin(e); VIEW.cos = h; VIEW.tan = Math.tan(e);
 }
 function setCamYaw(q) {
   camYaw = ((q % 4) + 4) % 4;
@@ -1679,13 +1686,12 @@ function player(dt) {
   // W is up the screen, which is diagonal across the tiles. With 90-degree snap rotation the
   // screen axes turn with the camera, so the input vector must turn with it too — otherwise
   // W walks sideways after a quarter turn and the controls feel broken.
-  let mx = (ix - iy) * Math.SQRT1_2, mz = (-ix - iy) * Math.SQRT1_2;
-  if (camYaw) { const q = camYaw, c = [1, 0, -1, 0][q], s = [0, 1, 0, -1][q], ox = mx, oz = mz; mx = ox * c - oz * s; mz = ox * s + oz * c }
+  let mx = ix * VIEW.rx - iy * VIEW.fx, mz = ix * VIEW.rz - iy * VIEW.fz;
   const m = Math.hypot(mx, mz); if (m > 1) { mx /= m; mz /= m }
   const aiming = (mouse.r || K.ControlLeft || touch.aim) && !P.act, w = weight(), over = w > cap(); const run = (K.ShiftLeft || K.ShiftRight || (touch.on && m > .95)) && !aiming && !P.sneak && P.en > 3 && !over;
   let sp = m > .05 ? (aiming ? 1.35 : P.sneak ? 1.15 : run ? 4.3 : 2.35) : 0; if (over) sp *= .6; if (P.act) sp *= .0; if (P.hp < 30) sp *= .8; P.grade = 0; if (!P.b && m > .05) { P.grade = hgt(P.x + mx, P.z + mz) - hgt(P.x - mx, P.z - mz); sp *= clamp(1 - P.grade * .9, .62, 1.18) } if (P.sw > 0) sp *= .6;
   const k = 1 - Math.exp(-14 * dt); P.vx = lerp(P.vx, mx * sp, k); P.vz = lerp(P.vz, mz * sp, k); if (Math.abs(P.vx) + Math.abs(P.vz) > .01) move(P, P.vx * dt, P.vz * dt, .24); const v = Math.hypot(P.vx, P.vz);
-  const ty = aiming ? (touch.on ? (Math.hypot(touch.ax, touch.ay) > .3 ? Math.atan2((touch.ax - touch.ay) * Math.SQRT1_2, (-touch.ax - touch.ay) * Math.SQRT1_2) : autoAim()) : Math.atan2(mouse.wx - P.x, mouse.wz - P.z)) : m > .05 ? Math.atan2(mx, mz) : P.yaw; P.yaw += clamp(adiff(ty, P.yaw), -dt * (aiming ? 16 : 11), dt * (aiming ? 16 : 11));
+  const ty = aiming ? (touch.on ? (Math.hypot(touch.ax, touch.ay) > .3 ? Math.atan2(touch.ax * VIEW.rx - touch.ay * VIEW.fx, touch.ax * VIEW.rz - touch.ay * VIEW.fz) : autoAim()) : Math.atan2(mouse.wx - P.x, mouse.wz - P.z)) : m > .05 ? Math.atan2(mx, mz) : P.yaw; P.yaw += clamp(adiff(ty, P.yaw), -dt * (aiming ? 16 : 11), dt * (aiming ? 16 : 11));
   P.aim = lerp(P.aim, aiming ? 1 : 0, 1 - Math.exp(-14 * dt)); P.aiming = aiming; const op = Math.floor(P.ph / Math.PI); P.ph += dt * (v * 2.5 + (v > .1 ? 1 : 0)); P.mv = lerp(P.mv, v < .1 ? 0 : v > 3 ? 1.9 : clamp(v / 2.2, .3, 1), 1 - Math.exp(-10 * dt));
   if (Math.floor(P.ph / Math.PI) !== op && v > .3) { burst(P.b ? 240 : 420, .07, P.sneak ? .03 : run ? .2 : .1, 'lowpass'); noise(P.x, P.z, P.lvl, P.sneak ? .9 : run ? 10 : 4.2) }
   P.b = bm[Math.floor(P.z) * W + Math.floor(P.x)]; P.y = lerp(P.y, groundY(P.x, P.z, P.lvl), 1 - Math.exp(-18 * dt)); P.sn = lerp(P.sn || 0, P.sneak ? 1 : 0, 1 - Math.exp(-10 * dt));
@@ -1711,17 +1717,28 @@ function streaming() { const cx = Math.floor(P.x), cz = Math.floor(P.z); for (le
 
 // ---------- view: which walls and buildings get out of the way
 const cutTo = new Float32Array(CUTN).fill(1e4); let cutT = 0;
+const turnView = d => { setCamYaw(camYaw + d); cutT = 0; say('View ' + (camYaw + 1) + ' of 4') };
+// March from a ground point toward the camera: how far until it enters this box, or -1 if it
+// never does. Slab test, so it holds for all four views. VIEW.fx and fz are never zero.
+function toCam(o, x, z) {
+  const a = (o.x - x) / VIEW.fx, b = (o.x + o.w - x) / VIEW.fx, c = (o.z - z) / VIEW.fz, d = (o.z + o.d - z) / VIEW.fz;
+  const s0 = Math.max(Math.min(a, b), Math.min(c, d), 0), s1 = Math.min(Math.max(a, b), Math.max(c, d));
+  return s1 > s0 ? s0 : -1;
+}
 function views(dt) {
   const b = P.b ? B[P.b] : null; if (b && !b.gen) genBuilding(b);
   if (b) { if (!floor || floor.b !== b || floor.l !== P.lvl) { const f = floorMesh(b, P.lvl); if (G.floor.geometry) G.floor.geometry.dispose(); G.floor.geometry = f.mb.geo(); const fresh = !floor || floor.b !== b || floor.l !== P.lvl; floor = { b, l: P.lvl, segs: f.segs, L: f.L }; bakeFloor(b, P.lvl); for (let i = 0; i < f.segs.length; i++) G.cut[(1024 + i) * 4] = 1e4; cutT = 0 } G.floor.visible = true } else { floor = null; G.floor.visible = false }
   // sight fan
   const n = POLN; for (let i = 0; i < n; i++) { const a = (i + .5) / n * TAU; G.pol[i * 4] = ray(P.lvl, P.x, P.z, Math.cos(a), Math.sin(a), 34, P.y + 1.5, P.b) } G.polT.needsUpdate = true;
   cutT -= dt; const roof = b && floor && floor.L.roof;
-  if (cutT <= 0) { cutT = .1; cutTo.fill(1e4, 0, 1023); const vx = Math.SQRT1_2, tn = Math.tan(Math.PI / 6), ax = Math.sin(P.yaw), az = Math.cos(P.yaw), reach = b && !roof ? 1.5 : 4.5 * Math.min(1.4, cam.zoom), pts = [[P.x, P.z], [P.x + 2.5, P.z - 2.5], [P.x - 2.5, P.z + 2.5], [P.x + ax * reach, P.z + az * reach], [P.x - 1.8, P.z - 1.8]];
-    for (const o of B) { if (!o || o === b) continue; if (Math.abs(o.x + o.w / 2 - P.x) > 45 || Math.abs(o.z + o.d / 2 - P.z) > 45) continue; const top = o.base + o.H + (o.kind === 'church' ? 17 : 1); let lim = 1e4; for (const [x, z] of pts) { const s0 = Math.max((o.x - x) / vx, (o.z - z) / vx, 0), s1 = Math.min((o.x + o.w - x) / vx, (o.z + o.d - z) / vx); if (s1 <= s0) continue; const y = P.y + s0 * tn; if (y < top) lim = Math.min(lim, y) } if (lim < 1e4) cutTo[o.id] = Math.max(o.base + .75, o.base + Math.floor((lim - o.base) / FH) * FH + .02) }
-    { const o = { x: TOWER.x - 4.2, z: TOWER.z - 4.2, w: 8.4, d: 8.4, base: hgt(TOWER.x, TOWER.z), H: 29 }; let lim = 1e4; if (Math.abs(o.x - P.x) < 45 && Math.abs(o.z - P.z) < 45) for (const [x, z] of pts.slice(0, 4)) { const s0 = Math.max((o.x - x) / vx, (o.z - z) / vx, 0), s1 = Math.min((o.x + o.w - x) / vx, (o.z + o.d - z) / vx); if (s1 > s0 && P.y + s0 * tn < o.base + o.H) lim = o.base + 1 } cutTo[1000] = lim; cutTo[1001] = b && !roof ? P.y + 1.6 : 1e4 }
+  if (cutT <= 0) { cutT = .1; cutTo.fill(1e4, 0, 1023); const { fx, fz, rx, rz, tan: tn } = VIEW, ax = Math.sin(P.yaw), az = Math.cos(P.yaw), reach = b && !roof ? 1.5 : 4.5 * Math.min(1.4, cam.zoom), pts = [[P.x, P.z], [P.x + rx * 3.5, P.z + rz * 3.5], [P.x - rx * 3.5, P.z - rz * 3.5], [P.x + ax * reach, P.z + az * reach], [P.x - fx * 2.5, P.z - fz * 2.5]];
+    for (const o of B) { if (!o || o === b) continue; if (Math.abs(o.x + o.w / 2 - P.x) > 45 || Math.abs(o.z + o.d / 2 - P.z) > 45) continue; const top = o.base + o.H + (o.kind === 'church' ? 17 : 1); let lim = 1e4; for (const [x, z] of pts) { const s0 = toCam(o, x, z); if (s0 < 0) continue; const y = P.y + s0 * tn; if (y < top) lim = Math.min(lim, y) } if (lim < 1e4) cutTo[o.id] = Math.max(o.base + .75, o.base + Math.floor((lim - o.base) / FH) * FH + .02) }
+    { const o = { x: TOWER.x - 4.2, z: TOWER.z - 4.2, w: 8.4, d: 8.4, base: hgt(TOWER.x, TOWER.z), H: 29 }; let lim = 1e4; if (Math.abs(o.x - P.x) < 45 && Math.abs(o.z - P.z) < 45) for (const [x, z] of pts.slice(0, 4)) { const s0 = toCam(o, x, z); if (s0 >= 0 && P.y + s0 * tn < o.base + o.H) lim = o.base + 1 } cutTo[1000] = lim; cutTo[1001] = b && !roof ? P.y + 1.6 : 1e4 }
     if (b) cutTo[b.id] = roof ? 1e4 : b.base + P.lvl * FH;
-    if (floor && !roof) { const L = floor.L, ok = new Uint8Array(L.rooms.length), pr = L.room[(Math.floor(P.z) - b.z) * b.w + Math.floor(P.x) - b.x]; if (pr >= 0) ok[pr] = 1; for (let i = 0; i < L.room.length; i++) if (!ok[L.room[i]]) { const x = b.x + i % b.w + .5, z = b.z + (i / b.w | 0) + .5, d = Math.hypot(x - P.x, z - P.z), a = Math.atan2(z - P.z, x - P.x); if (G.pol[(Math.floor((a / TAU + 1) * n) % n) * 4] > d - .1) ok[L.room[i]] = 1 } const y = b.base + P.lvl * FH; floor.segs.forEach((s, i) => { cutTo[1024 + i] = s.far >= 0 && ok[s.far] ? y + .3 : 1e4 }) } }
+    if (floor && !roof) { const L = floor.L, ok = new Uint8Array(L.rooms.length), pr = L.room[(Math.floor(P.z) - b.z) * b.w + Math.floor(P.x) - b.x]; if (pr >= 0) ok[pr] = 1; for (let i = 0; i < L.room.length; i++) if (!ok[L.room[i]]) { const x = b.x + i % b.w + .5, z = b.z + (i / b.w | 0) + .5, d = Math.hypot(x - P.x, z - P.z), a = Math.atan2(z - P.z, x - P.x); if (G.pol[(Math.floor((a / TAU + 1) * n) % n) * 4] > d - .1) ok[L.room[i]] = 1 } const y = b.base + P.lvl * FH; 
+      // a wall drops when the room on its far side from the camera is one we can see into.
+      // seg.far is the -x/-z room and seg.near the +x/+z one, so which is which turns with the view.
+      floor.segs.forEach((s, i) => { const r = (s.ns ? fz : fx) > 0 ? s.far : s.near; cutTo[1024 + i] = r >= 0 && ok[r] ? y + .3 : 1e4 }) } }
   G.u.uFY.value = b ? b.base + P.lvl * FH : 0;
   // CUTAWAY FALL. Every building used to ease to its target at one uniform rate, so a whole
   // block dropped in unison and read as a switch being thrown. Max wanted it "hypnotic, falling
@@ -1759,12 +1776,12 @@ function views(dt) {
 
 // ---------- camera
 const scaleOf = () => clamp(Math.min(innerHeight / 1000, innerWidth / 1500), .5, 1.6);
-function screenToWorld(sx, sy, y) { const w = G.wpp || .02, a = (sx - innerWidth / 2) * w, b = -(sy - innerHeight / 2) * w; // invert the 2:1 projection onto the plane at height y
-  const f = (b - (y - cam.y) * Math.cos(Math.PI / 6)) / .5, r = a; return [cam.x + (r - f) * Math.SQRT1_2, cam.z + (-r - f) * Math.SQRT1_2] }
+function screenToWorld(sx, sy, y) { const w = G.wpp || .02, a = (sx - innerWidth / 2) * w, b = -(sy - innerHeight / 2) * w; // invert the camera projection onto the plane at height y
+  const f = (b - (y - cam.y) * VIEW.cos) / VIEW.sin; return [cam.x + a * VIEW.rx - f * VIEW.fx, cam.z + a * VIEW.rz - f * VIEW.fz] }
 function camera(dt) {
   // locked angle, centred on the player; holding aim slides the view toward the cursor and it eases back on release
   cam.zoom = lerp(cam.zoom, ZOOMS[cam.zi], 1 - Math.exp(-9 * dt)); if (Math.abs(cam.zoom - ZOOMS[cam.zi]) < .002) cam.zoom = ZOOMS[cam.zi]; let tx = 0, tz = 0;
-  if ((mouse.r || K.ControlLeft) && !touch.on && S.mode === 'play') { const w = G.wpp || .02, dead = 40, px = mouse.x - innerWidth / 2, py = mouse.y - innerHeight / 2, l = Math.hypot(px, py), k = Math.max(0, l - dead) / (l || 1) * .62, a = px * k * w, f = -py * k * w / .5; tx = (a - f) * Math.SQRT1_2; tz = (-a - f) * Math.SQRT1_2 }
+  if ((mouse.r || K.ControlLeft) && !touch.on && S.mode === 'play') { const w = G.wpp || .02, dead = 40, px = mouse.x - innerWidth / 2, py = mouse.y - innerHeight / 2, l = Math.hypot(px, py), k = Math.max(0, l - dead) / (l || 1) * .62, a = px * k * w, f = -py * k * w / VIEW.sin; tx = a * VIEW.rx - f * VIEW.fx; tz = a * VIEW.rz - f * VIEW.fz }
   const s = 1 - Math.exp(-(tx || tz ? 5.5 : 7) * dt); cam.ox = lerp(cam.ox, tx, s); cam.oz = lerp(cam.oz, tz, s); const q = 1 - Math.exp(-22 * dt); cam.px = lerp(cam.px ?? P.x, P.x, q); cam.pz = lerp(cam.pz ?? P.z, P.z, q); if (Math.hypot(cam.px - P.x, cam.pz - P.z) > 6) { cam.px = P.x; cam.pz = P.z } cam.x = cam.px + cam.ox; cam.z = cam.pz + cam.oz; cam.y = lerp(cam.y, P.y + .85, 1 - Math.exp(-10 * dt)); const m = screenToWorld(mouse.x, mouse.y, P.y + .9); mouse.wx = m[0]; mouse.wz = m[1];
 }
 function people(dt) {
@@ -1777,6 +1794,7 @@ function people(dt) {
 
 // ---------- interface
 const IC = {
+  turn: 'M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 2.5v4.5h-4.5M6 21.5V17h4.5',
   heart: 'M12 20C5 15 3 11.5 3 8.5A4.5 4.5 0 0 1 12 7a4.5 4.5 0 0 1 9 1.5C21 11.5 19 15 12 20z', bolt: 'M13 3 5 14h6l-1 7 8-11h-6z', food: 'M7 3v8m-3-8v5a3 3 0 0 0 6 0V3M7 11v10M17 3c-2 2-3 5-3 9h3v9', drop: 'M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z',
   blade: 'M4 20l4-4M7 13l4 4M9 15 20 4c0 5-3 9-9 13', blunt: 'M4 20 15 9M13 6l5 5 3-3-5-5z', gun: 'M3 8h17v4h-8l-1 3H8l-1 5H4l1.5-8H3zM12 12v2', med: 'M9 4h6v5h5v6h-5v5H9v-5H4V9h5z', flare: 'M5 21 13 11M12 8l4 4M16 5l1-3M19 8l3-1M18 6l3-3', torch: 'M8 3h8l-1 6-1 2v10h-4V11L9 9zM12 14v2', bag: 'M6 9h12l1 12H5zM9 9V6a3 3 0 0 1 6 0v3', map: 'M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14', gear: 'M4 7h10M18 7h2M4 17h2M10 17h10M16 4.5v5M8 14.5v5', hand: 'M7 12V6.5a1.5 1.5 0 0 1 3 0V11V4.5a1.5 1.5 0 0 1 3 0V11V6a1.5 1.5 0 0 1 3 0v8c0 4-2 7-5.5 7S6 19 4.5 15.5 4 12 5.5 12.5L7 14', ammo: 'M8 21V9c0-3 2-6 2-6s2 3 2 6v12zM15 21v-9c0-2 1.5-4 1.5-4S18 10 18 12v9z', box: 'M4 8l8-4 8 4v9l-8 4-8-4zM4 8l8 4 8-4M12 12v9', cloth: 'M8 4 3 8l2 4 2-1v9h10v-9l2 1 2-4-5-4c-1 2-7 2-8 0z', radio: 'M4 9h16v11H4zM7 9 17 3M8 14.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M15 13h2M15 16h2', eye: 'M2 12c3-5 6-7 10-7s7 2 10 7c-3 5-6 7-10 7s-7-2-10-7zM9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0', shove: 'M3 12h11M10 7l5 5-5 5M19 5v14', crouch: 'M14 4a2 2 0 1 0 .1 0M13 9 8 12l5 3-2 6M13 9l4 4h3', reload: 'M19 8a8 8 0 1 0 1 6M20 4v5h-5', book: 'M5 4h12a2 2 0 0 1 2 2v14H7a2 2 0 0 1-2-2zM5 18a2 2 0 0 1 2-2h12'
 };
@@ -1940,7 +1958,7 @@ function showDots() {
     const t = dotList[i], e = el.children[i];
     if (!t) { e.style.opacity = 0; continue; }
     const dx = t.x - cam.x, dz = t.z - cam.z, dy = groundY(t.x, t.z, t.l) + .75 - cam.y;
-    const sx = Math.round((dx - dz) * Math.SQRT1_2 / w), sy = Math.round(((dx + dz) * .353553 - dy * .866025) / w);
+    const sx = Math.round((dx * VIEW.rx + dz * VIEW.rz) / w), sy = Math.round(((dx * VIEW.fx + dz * VIEW.fz) * VIEW.sin - dy * VIEW.cos) / w);
     if (e._sx !== sx || e._sy !== sy) { e._sx = sx; e._sy = sy; e.style.transform = `translate(${sx}px,${sy}px)` }
     const got = S.looted[t.key], spent = got && !Object.keys(got).length;
     e.className = spent ? 'spent' : t.d < 1.9 ? 'near' : '';
@@ -1950,7 +1968,7 @@ function showDots() {
 const MK = []; function marks() {
   showDots();
   if (!MK.length) for (let i = 0; i < 14; i++) { const e = document.createElement('div'); e.className = 'mk'; e.hidden = true; $('marks').append(e); MK.push(e) }
-  let n = 0; const w = G.wpp || .02; for (const z of Z) { if (n >= MK.length) break; if (z.dead || z.fade < .5 || (z.aw < .12 && z.al <= 0)) continue; const dx = z.x - cam.x, dy = z.y + 2.05 * z.s - cam.y, dz = z.z - cam.z, sx = (dx - dz) * Math.SQRT1_2 / w + innerWidth / 2, sy = innerHeight / 2 - (dy * Math.cos(Math.PI / 6) - (dx + dz) * Math.SQRT1_2 * .5) / w; if (sx < 0 || sy < 0 || sx > innerWidth || sy > innerHeight) continue; const e = MK[n++], h = z.al > 0; e.hidden = false; e.style.transform = `translate(${sx | 0}px,${sy | 0}px)`; e.style.setProperty('--a', h ? 1 : z.aw); if (e.dataset.h !== String(h)) { e.dataset.h = h; e.textContent = h ? '!' : '?' } } for (; n < MK.length; n++) MK[n].hidden = true;
+  let n = 0; const w = G.wpp || .02; for (const z of Z) { if (n >= MK.length) break; if (z.dead || z.fade < .5 || (z.aw < .12 && z.al <= 0)) continue; const dx = z.x - cam.x, dy = z.y + 2.05 * z.s - cam.y, dz = z.z - cam.z, sx = (dx * VIEW.rx + dz * VIEW.rz) / w + innerWidth / 2, sy = innerHeight / 2 - (dy * VIEW.cos - (dx * VIEW.fx + dz * VIEW.fz) * VIEW.sin) / w; if (sx < 0 || sy < 0 || sx > innerWidth || sy > innerHeight) continue; const e = MK[n++], h = z.al > 0; e.hidden = false; e.style.transform = `translate(${sx | 0}px,${sy | 0}px)`; e.style.setProperty('--a', h ? 1 : z.aw); if (e.dataset.h !== String(h)) { e.dataset.h = h; e.textContent = h ? '!' : '?' } } for (; n < MK.length; n++) MK[n].hidden = true;
 }
 // ---------- maps
 let base = null; const MS = 3;
@@ -2103,7 +2121,7 @@ function boot() {
 addEventListener('resize', resize);
 addEventListener('keydown', e => {
   if (e.target.matches && e.target.matches('input,select') && e.code !== 'Escape') return; if (S.mode !== 'play') return; if (['Space', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code) || (e.ctrlKey && /^Key[WASDEFRC]$/.test(e.code))) e.preventDefault(); if (!e.repeat) { if (e.code === 'KeyE') K.eUsed = 0;
-    if (e.code === 'Tab' || e.code === 'KeyI') toggle('bag'); else if (e.code === 'KeyM') toggle('map'); else if (e.code === 'Escape') { if (isOpen('map')) toggle('map', false); else if (isOpen('opts')) toggle('opts', false); else if (isOpen('bag')) toggle('bag', false); else toggle('opts') } else if (e.code === 'KeyC') P.sneak = !P.sneak; else if (e.code === 'KeyF') { if (S.inv.torch) { P.torch = !P.torch; burst(3500, .03, .15); ui() } else say('You have no flashlight') } else if (e.code === 'KeyR') reload(); else if (e.code === 'Space') shove(); else if (e.code === 'KeyQ') { say('“Hey!”'); noise(P.x, P.z, P.lvl, 24); tone(320, 240, .3, .2, 'sawtooth') } else if (e.code === 'BracketLeft') { setCamYaw(camYaw - 1); say('View ' + (camYaw + 1) + ' of 4') } else if (e.code === 'BracketRight') { setCamYaw(camYaw + 1); say('View ' + (camYaw + 1) + ' of 4') } else if (e.code === 'Equal') zoomBy(-1); else if (e.code === 'Minus') zoomBy(1); else if (e.code === 'KeyG') { const c = near[sel]; if (c) { for (const k of Object.keys(content(c))) take(k, 1) } } else if (/^Digit[1-5]$/.test(e.code)) slot(+e.code[5] - 1); else if (e.code === 'KeyT') throwFlare(); } K[e.code] = 1;
+    if (e.code === 'Tab' || e.code === 'KeyI') toggle('bag'); else if (e.code === 'KeyM') toggle('map'); else if (e.code === 'Escape') { if (isOpen('map')) toggle('map', false); else if (isOpen('opts')) toggle('opts', false); else if (isOpen('bag')) toggle('bag', false); else toggle('opts') } else if (e.code === 'KeyC') P.sneak = !P.sneak; else if (e.code === 'KeyF') { if (S.inv.torch) { P.torch = !P.torch; burst(3500, .03, .15); ui() } else say('You have no flashlight') } else if (e.code === 'KeyR') reload(); else if (e.code === 'Space') shove(); else if (e.code === 'KeyQ') { say('“Hey!”'); noise(P.x, P.z, P.lvl, 24); tone(320, 240, .3, .2, 'sawtooth') } else if (e.code === 'BracketLeft') turnView(-1); else if (e.code === 'BracketRight') turnView(1); else if (e.code === 'Equal') zoomBy(-1); else if (e.code === 'Minus') zoomBy(1); else if (e.code === 'KeyG') { const c = near[sel]; if (c) { for (const k of Object.keys(content(c))) take(k, 1) } } else if (/^Digit[1-5]$/.test(e.code)) slot(+e.code[5] - 1); else if (e.code === 'KeyT') throwFlare(); } K[e.code] = 1;
 });
 addEventListener('keyup', e => { K[e.code] = 0 }); addEventListener('blur', () => { for (const k in K) K[k] = 0; mouse.l = mouse.r = 0 });
 const zoomBy = d => { cam.zi = clamp(cam.zi + d, 0, ZOOMS.length - 1) };
@@ -2132,7 +2150,7 @@ document.body.classList.add('labels');
   };
   $('go').onclick = () => { if (S.fresh === false) location.reload(); start(false) }; $('cont').onclick = () => start(true); $('again').onclick = () => location.reload();
   $('bag').addEventListener('click', e => { const b = e.target.closest('button'), li = e.target.closest('li[data-k]'); if (!b) return; const k = li && li.dataset.k; if (b.dataset.i !== undefined) { sel = +b.dataset.i; ui(1) } else if (b.id === 'all') { for (const q of Object.keys(content(near[sel]))) take(q, 1) } else if (b.dataset.a === 'use') use(k); else if (b.dataset.a === 'drop') drop(k); else if (b.dataset.a === 'take') take(k); b.blur() }); $('bag').addEventListener('dblclick', e => { const li = e.target.closest('li[data-k]'); if (li && !e.target.closest('button') && li.dataset.s === 'loot') take(li.dataset.k, 1) });
-  for (const [b, p] of [['lootp', 'bag'], ['bbag', 'bag'], ['xbag', 'bag'], ['bmap', 'map'], ['bopt', 'opts'], ['xmap', 'map'], ['xopt', 'opts']]) $(b).onclick = e => { toggle(p); e.currentTarget.blur() }; $('zin').onclick = () => zoomBy(-1); $('zout').onclick = () => zoomBy(1);
+  for (const [b, p] of [['lootp', 'bag'], ['bbag', 'bag'], ['xbag', 'bag'], ['bmap', 'map'], ['bopt', 'opts'], ['xmap', 'map'], ['xopt', 'opts']]) $(b).onclick = e => { toggle(p); e.currentTarget.blur() }; $('bview').onclick = e => { turnView(1); e.currentTarget.blur() }; $('zin').onclick = () => zoomBy(-1); $('zout').onclick = () => zoomBy(1);
   for (const k in G.set) $('g-' + k).onchange = e => { G.set[k] = e.target.checked ? 1 : 0; O.pre = Object.keys(PRE).find(p => Object.keys(PRE[p]).every(q => PRE[p][q] === G.set[q])) || ''; opts() }; $('pres').onclick = e => { const p = e.target.dataset.p; if (p && applyPreset(p)) opts() }; $('g-res').onchange = e => { O.res = e.target.value; rs = 1; resize(); opts() }; $('hr').oninput = e => { S.hour = +e.target.value; $('hrv').textContent = clock() }; $('hold').onchange = e => { S.hold = e.target.checked }; $('vol').oninput = e => { vol.v = +e.target.value; if (master) master.gain.value = vol.v; opts() };
   $('hot').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { slot(+b.dataset.n); b.blur() } }); 
   // touch: floating stick on the left (push to the rim to run), action pad on the right, pinch to zoom
